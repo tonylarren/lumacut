@@ -64,6 +64,11 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release/*.exe release/*.blockmap release/latest.yml release/SHA256SUMS.txt \
-            --repo "$RELEASE_REPO" --title "LumaCut ${GITHUB_REF_NAME}" \
-            --notes "Install LumaCut-Setup (recommended) or run the Portable .exe. Existing copies update from App settings → Updates."
+          files="release/*.exe release/*.blockmap release/latest.yml release/SHA256SUMS.txt"
+          if gh release view "${GITHUB_REF_NAME}" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            # release already created on github.com: attach the build + update files to it
+            gh release upload "${GITHUB_REF_NAME}" $files --repo "$RELEASE_REPO" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" $files --repo "$RELEASE_REPO" --title "LumaCut ${GITHUB_REF_NAME}" \
+              --notes "Install LumaCut-Setup (recommended) or run the Portable .exe. Existing copies update from App settings → Updates."
+          fi
