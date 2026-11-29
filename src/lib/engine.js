@@ -135,6 +135,7 @@ export class PreviewEngine {
     for (const c of project.clips) {
       if (c.type !== 'video' && c.type !== 'audio') continue;
       const m = media[c.mediaId]; if (!m) continue;
+      if (c.disabled) continue;
       alive.add(c.id);
       const tr = tracks[c.trackId];
       const lt = t - c.start;
@@ -277,7 +278,7 @@ export class PreviewEngine {
     for (const track of visualTrackOrder(project)) {
       if (track.hidden) continue;
       for (const c of project.clips) {
-        if (c.trackId !== track.id || !isVisual(c)) continue;
+        if (c.trackId !== track.id || !isVisual(c) || c.disabled) continue;
         const lt = t - c.start;
         if (lt < 0 || lt >= c.duration) continue;
         const { anim, smax } = this.animOf(c, W, H, project.fps);

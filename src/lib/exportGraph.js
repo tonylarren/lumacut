@@ -118,7 +118,7 @@ export function buildExport(project, opts, assets = {}) {
   const args = [], graph = [], files = [];
   let inputIdx = 0;
   const addInput = (a) => { args.push(...a); return inputIdx++; };
-  const inRange = (c) => c.start < re && c.start + c.duration > rs;
+  const inRange = (c) => !c.disabled && c.start < re && c.start + c.duration > rs;
 
   // ---------- VIDEO ----------
   const clipInput = {};

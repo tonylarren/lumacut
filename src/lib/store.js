@@ -351,6 +351,91 @@ export const useStore = create((set, get) => ({
     const t = dir < 0 ? [...pts].reverse().find((x) => x < playhead - 1e-3) : pts.find((x) => x > playhead + 1e-3);
     if (t !== undefined) { set({ playing: false }); get().setPlayhead(t); }
   },
+  /** Q / W: remove from the clip start (or end) to the playhead and close the gap (ripple). */
+  rippleTrimToPlayhead(side) {
+    const { project, playhead, selection } = get();
+    const locked = (c) => project.tracks.find((t) => t.id === c.trackId)?.locked;
+    const targets = project.clips.filter((c) => (selection.length ? selection.includes(c.id) : true) && !locked(c) && playhead > c.start + 0.02 && playhead < c.start + c.duration - 0.02);
+    if (!targets.length) { get().notify('Put the playhead over the clip you want to trim'); return; }
+    get().commit((p) => {
+      for (const t of targets) {
+        const c = p.clips.find((x) => x.id === t.id);
+        const oldEnd = c.start + c.duration, local = playhead - c.start;
+        const removed = side === 'start' ? local : oldEnd - playhead;
+        if (side === 'start') { shiftKeyframes(c, local, c.duration - local); c.in += local * c.speed; c.duration -= local; c.transitionIn = null; c.fadeIn = 0; }
+        else { shiftKeyframes(c, 0, local); c.duration = local; c.transitionOut = null; c.fadeOut = 0; }
+        for (const x of p.clips) if (x.id !== c.id && x.trackId === c.trackId && x.start >= oldEnd - 1e-6) x.start = Math.max(0, x.start - removed);
+      }
+    });
+    if (side === 'start') { const first = targets.reduce((m, c) => Math.min(m, c.start), Infinity); set({ playhead: first }); }
+  },
+  /** Split every unlocked track at the playhead, ignoring the selection. */
+  splitAllAt(time) { get().splitAt(time, get().project.clips.map((c) => c.id)); },
+  cutSelection() { if (!get().selection.length) return; get().copySelection(); get().deleteSelection(false); },
+  /** Ctrl+Shift+V: insert the clipboard at the playhead, pushing later clips on those tracks to the right. */
+  pasteInsert() {
+    const cb = get().clipboard; if (!cb || !cb.length) return;
+    const ph = get().playhead;
+    const t0 = Math.min(...cb.map((c) => c.start)), span = Math.max(...cb.map((c) => c.start + c.duration)) - t0;
+    const tracksUsed = [...new Set(cb.map((c) => c.trackId))];
+    // split clips under the playhead on those tracks first
+    const under = get().project.clips.filter((c) => tracksUsed.includes(c.trackId) && ph > c.start + 0.02 && ph < c.start + c.duration - 0.02).map((c) => c.id);
+    if (under.length) get().splitAt(ph, under);
+    const ids = [];
+    get().commit((p) => {
+      for (const c of p.clips) if (tracksUsed.includes(c.trackId) && c.start >= ph - 1e-6) c.start += span;
+      for (const c of cb) {
+        const d = clone(c); d.id = uid('clip'); d.start = ph + (c.start - t0);
+        if (!p.tracks.find((t) => t.id === d.trackId)) d.trackId = p.tracks.find((t) => t.type === trackTypeFor(d)).id;
+        p.clips.push(d); ids.push(d.id);
+      }
+    });
+    set({ selection: ids });
+  },
+  /** D: select the clips under the playhead (topmost visual track first). */
+  selectUnderPlayhead() {
+    const { project, playhead } = get();
+    const ids = project.clips.filter((c) => playhead >= c.start - 1e-6 && playhead < c.start + c.duration - 1e-6).map((c) => c.id);
+    set({ selection: ids });
+    if (!ids.length) get().notify('No clip under the playhead');
+  },
+  /** Alt+Up / Alt+Down: move selected clips to the adjacent track of the same type (if the space is free). */
+  moveSelectionTrack(dir) {
+    const sel = get().selection; if (!sel.length) return;
+    let blocked = false;
+    get().commit((p) => {
+      const plan = {};
+      for (const c of p.clips.filter((x) => sel.includes(x.id))) {
+        const list = p.tracks.filter((t) => t.type === trackTypeFor(c));
+        const i = list.findIndex((t) => t.id === c.trackId) + dir;
+        if (i < 0 || i >= list.length || list[i].locked) { blocked = true; return false; }
+        plan[c.id] = list[i].id;
+      }
+      for (const [id, tid] of Object.entries(plan)) { const c = p.clips.find((x) => x.id === id); if (overlaps(p, c, tid, c.start, c.duration, sel)) { blocked = true; return false; } }
+      for (const [id, tid] of Object.entries(plan)) p.clips.find((x) => x.id === id).trackId = tid;
+    });
+    if (blocked) get().notify('No free space on that track');
+  },
+  /** Shift+E: disabled clips stay on the timeline but are skipped in preview and export. */
+  toggleClipsEnabled() {
+    const sel = get().selection; if (!sel.length) { get().notify('Select clips to enable / disable'); return; }
+    const anyEnabled = get().project.clips.some((c) => sel.includes(c.id) && !c.disabled);
+    get().commit((p) => { for (const c of p.clips) if (sel.includes(c.id)) c.disabled = anyEnabled; });
+    get().notify(anyEnabled ? 'Clip disabled' : 'Clip enabled');
+  },
+  /** In / Out marks (used as the export range). */
+  markIn() { const ph = get().playhead; get().commit((p) => { p.markIn = ph; if (p.markOut != null && p.markOut <= ph) p.markOut = null; }); },
+  markOut() { const ph = get().playhead; get().commit((p) => { p.markOut = ph; if (p.markIn != null && p.markIn >= ph) p.markIn = null; }); },
+  markClip() {
+    const { project, selection, playhead } = get();
+    let clips = project.clips.filter((c) => selection.includes(c.id));
+    if (!clips.length) clips = project.clips.filter((c) => playhead >= c.start && playhead < c.start + c.duration);
+    if (!clips.length) { get().notify('Select a clip to mark'); return; }
+    const a = Math.min(...clips.map((c) => c.start)), b = Math.max(...clips.map((c) => c.start + c.duration));
+    get().commit((p) => { p.markIn = a; p.markOut = b; });
+  },
+  clearMarks() { get().commit((p) => { if (p.markIn == null && p.markOut == null) return false; p.markIn = null; p.markOut = null; }); },
+  goToMark(which) { const v = get().project[which === 'in' ? 'markIn' : 'markOut']; if (v != null) { set({ playing: false }); get().setPlayhead(v); } },
   selectAllOnTrack(trackId) { set({ selection: get().project.clips.filter((c) => c.trackId === trackId).map((c) => c.id) }); },
 
   // ---------- keyframes ----------

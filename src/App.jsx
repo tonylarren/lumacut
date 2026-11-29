@@ -5,10 +5,10 @@ import MediaPanel from './components/MediaPanel.jsx';
 import Viewer from './components/Viewer.jsx';
 import Inspector from './components/Inspector.jsx';
 import Timeline from './components/Timeline.jsx';
-import { ExportDialog, SettingsDialog } from './components/Dialogs.jsx';
+import { ExportDialog, SettingsDialog, ShortcutsDialog } from './components/Dialogs.jsx';
 import { AppSettingsDialog, useUpdateState, installUpdateFlow } from './components/AppSettings.jsx';
-import { openProjectFlow, importFlow, confirmDiscard } from './lib/actions.js';
-import { projectDuration } from './lib/model.js';
+import { handleShortcut } from './lib/shortcuts.js';
+import { confirmDiscard } from './lib/actions.js';
 import { Icon } from './components/ui.jsx';
 
 export default function App() {
@@ -19,51 +19,7 @@ export default function App() {
   const [tlHeight, setTlHeight] = useState(() => { try { return +localStorage.getItem('tlHeight') || 300; } catch { return 300; } });
 
   useEffect(() => {
-    const onKey = (e) => {
-      const tag = (e.target.tagName || '').toLowerCase();
-      if (tag === 'input' && !['range', 'checkbox', 'color'].includes(e.target.type) || tag === 'textarea' || tag === 'select') return;
-      const st = useStore.getState();
-      const ctrl = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
-      const fps = st.project.fps;
-      const handled = () => e.preventDefault();
-      if (ctrl && k === 'z' && !e.shiftKey) { handled(); st.undo(); }
-      else if (ctrl && (k === 'y' || (k === 'z' && e.shiftKey))) { handled(); st.redo(); }
-      else if (ctrl && k === 's') { handled(); st.saveProject(e.shiftKey); }
-      else if (ctrl && k === 'o') { handled(); openProjectFlow(); }
-      else if (ctrl && k === 'n') { handled(); confirmDiscard().then((ok) => ok && st.newProject()); }
-      else if (ctrl && k === 'i') { handled(); importFlow(); }
-      else if (ctrl && k === 'e') { handled(); st.setDialog('export'); }
-      else if (ctrl && k === 'd') { handled(); st.duplicateSelection(); }
-      else if (ctrl && k === 'c') { handled(); st.copySelection(); }
-      else if (ctrl && k === 'v') { handled(); st.paste(); }
-      else if (ctrl && k === 'b') { handled(); st.splitAt(st.playhead); }
-      else if (ctrl && k === 'a') { handled(); st.select(st.project.clips.map((c) => c.id)); }
-      else if (ctrl) return;
-      else if (k === ' ') { handled(); st.setPlaying(!st.playing); }
-      else if (k === 's') { handled(); st.splitAt(st.playhead); }
-      else if (k === 'delete' || k === 'backspace') { handled(); st.deleteSelection(e.shiftKey); }
-      else if (k === ',' || k === '<') { handled(); st.nudgeSelection(e.shiftKey ? -10 : -1); }
-      else if (k === '.' || k === '>') { handled(); st.nudgeSelection(e.shiftKey ? 10 : 1); }
-      else if (k === '[') { handled(); st.trimToPlayhead('start'); }
-      else if (k === ']') { handled(); st.trimToPlayhead('end'); }
-      else if (k === 'arrowup') { handled(); st.jumpEdit(-1); }
-      else if (k === 'arrowdown') { handled(); st.jumpEdit(1); }
-      else if (k === 'n') { st.toggleSnapping(); st.notify(useStore.getState().snapping ? 'Snapping on' : 'Snapping off'); }
-      else if (k === 'z' && e.shiftKey) { window.dispatchEvent(new CustomEvent('lumacut:fit')); }
-      else if (k === 'arrowleft') { handled(); st.setPlaying(false); st.setPlayhead(st.playhead - (e.shiftKey ? 1 : 1 / fps)); }
-      else if (k === 'arrowright') { handled(); st.setPlaying(false); st.setPlayhead(st.playhead + (e.shiftKey ? 1 : 1 / fps)); }
-      else if (k === 'home') { handled(); st.setPlayhead(0); }
-      else if (k === 'end') { handled(); st.setPlayhead(projectDuration(st.project)); }
-      else if (k === 'j') { st.setPlayhead(st.playhead - 5); }
-      else if (k === 'k') { st.setPlaying(false); }
-      else if (k === 'l') { st.setPlaying(true); }
-      else if (k === 'v') { st.setTool('select'); }
-      else if (k === 'b') { st.setTool('blade'); }
-      else if (k === '=' || k === '+') { window.dispatchEvent(new CustomEvent('lumacut:zoom', { detail: 1.3 })); }
-      else if (k === '-') { window.dispatchEvent(new CustomEvent('lumacut:zoom', { detail: 1 / 1.3 })); }
-      else if (k === 'escape') { st.select([]); st.setDialog(null); }
-    };
+    const onKey = (e) => { handleShortcut(e); };
     window.addEventListener('keydown', onKey);
     // Close guard
     window.lumacut.onBeforeClose(async () => {
@@ -115,6 +71,7 @@ export default function App() {
       {dialog === 'export' && <ExportDialog />}
       {dialog === 'settings' && <SettingsDialog />}
       {dialog === 'app' && <AppSettingsDialog />}
+      {dialog === 'shortcuts' && <ShortcutsDialog />}
       <UpdatePrompt />
       {fileDrag && <div className="file-drop-overlay"><div><Icon name="import" size={40} /><b>Drop to import</b><span>Drop on the timeline to import and place the clip there</span></div></div>}
       {toast && <div className={'toast ' + toast.kind} key={toast.id} onClick={() => useStore.setState({ toast: null })}>{toast.msg}</div>}

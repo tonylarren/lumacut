@@ -1,7 +1,7 @@
 {
   "name": "lumacut",
   "productName": "LumaCut",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "LumaCut - a standalone desktop video editor with a multi-track timeline, color grading, text, transitions and FFmpeg export.",
   "author": "LumaCut contributors",
   "license": "MIT",

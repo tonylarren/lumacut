@@ -113,18 +113,23 @@ The app reads releases from the repository in `package.json` → `lumacutUpdates
 
 ## Keyboard shortcuts
 
+Press **?** in the app for the full, searchable list. They work on QWERTY and AZERTY keyboards; punctuation keys also have letter or arrow alternatives.
+
 | Key | Action | Key | Action |
 |---|---|---|---|
-| Space | Play / pause | S, Ctrl+B | Split at playhead |
-| ← / → | Previous / next frame (Shift: 1 s) | Del / Shift+Del | Delete / ripple delete |
-| Home / End | Go to start / end | Ctrl+D | Duplicate |
-| J / K / L | Back 5 s / stop / play | Ctrl+C / Ctrl+V | Copy / paste at playhead |
-| V / B | Select / Blade tool | Ctrl+Z / Ctrl+Y | Undo / redo |
-| + / − or Ctrl+wheel | Zoom timeline | Ctrl+S / Ctrl+Shift+S | Save / save as |
-| Ctrl+I | Import media | Ctrl+E | Export |
-| [ / ] | Trim clip start / end to playhead | , / . | Nudge clip 1 frame (Shift: 10) |
-| ↑ / ↓ | Previous / next edit point | N | Toggle snapping |
-| Alt+drag clip edge | Ripple trim | Shift+Z | Zoom to fit |
+| **C** (or S, Ctrl+B) | Cut at playhead (selected clips, or every clip under the playhead) | Shift+C | Cut all tracks at playhead |
+| **Q** / **W** | Ripple trim start / end to playhead (closes the gap) | Shift+Q / Shift+W (or [ / ]) | Trim start / end to playhead (leaves a gap) |
+| Del / Shift+Del | Delete / ripple delete | Ctrl+X / C / V | Cut / copy / paste at playhead |
+| Ctrl+Shift+V | Paste insert (pushes later clips right) | Ctrl+D | Duplicate |
+| D | Select clips under the playhead | Shift+E | Enable / disable clip |
+| Alt+↑ / Alt+↓ | Move clip to the track above / below | Alt+← / → (or , / .) | Nudge 1 frame (Alt+Shift or < / >: 10 frames) |
+| I / O | Mark In / Out (export range) | X / Alt+X | Mark clip as In/Out / clear |
+| Space · K · L · J | Play/pause · stop · play · back 5 s | ← / → (Shift: 1 s) | Previous / next frame |
+| ↑ / ↓ | Previous / next edit point | Home / End | Start / end |
+| V / B | Selection / blade tool | N | Snapping on/off |
+| + / − · Shift+Z | Zoom timeline · zoom to fit | Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+S · Ctrl+Shift+S | Save · save as | Ctrl+I · Ctrl+E | Import · export |
+| Alt+drag clip edge | Ripple trim | ? | Show all shortcuts |
 
 ## Building from source
 

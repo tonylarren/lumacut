@@ -338,17 +338,22 @@ export default function Timeline() {
       if (!useStore.getState().selection.includes(clip.id)) st.select([clip.id]);
       const n = useStore.getState().selection.length;
       setMenu({ x: e.clientX, y: e.clientY, items: [
-        { label: 'Split at playhead', key: 'S', action: () => st.splitAt(useStore.getState().playhead) },
+        { label: 'Cut at playhead', key: 'C', action: () => st.splitAt(useStore.getState().playhead) },
         { label: 'Split here', action: () => st.splitAt(t, [clip.id]) },
-        { label: 'Trim start to playhead', key: '[', action: () => st.trimToPlayhead('start') },
-        { label: 'Trim end to playhead', key: ']', action: () => st.trimToPlayhead('end') },
+        { label: 'Ripple trim start to playhead', key: 'Q', action: () => st.rippleTrimToPlayhead('start') },
+        { label: 'Ripple trim end to playhead', key: 'W', action: () => st.rippleTrimToPlayhead('end') },
+        { label: 'Trim start to playhead', key: 'Shift+Q', action: () => st.trimToPlayhead('start') },
+        { label: 'Trim end to playhead', key: 'Shift+W', action: () => st.trimToPlayhead('end') },
         null,
+        { label: 'Cut', key: 'Ctrl+X', action: () => st.cutSelection() },
         { label: n > 1 ? `Copy ${n} clips` : 'Copy', key: 'Ctrl+C', action: () => st.copySelection() },
         { label: 'Duplicate', key: 'Ctrl+D', action: () => st.duplicateSelection() },
         null,
         ...(clip.type !== 'text' && clip.type !== 'image' ? [{ label: 'Speed', sub: [0.25, 0.5, 1, 1.5, 2, 4].map((v) => ({ label: `${v}×`, checked: Math.abs(clip.speed - v) < 0.01, action: () => st.applyToSelection((c, p) => { if (c.type !== 'video' && c.type !== 'audio') return; const m = p.media.find((x) => x.id === c.mediaId); const src = c.duration * c.speed; c.speed = v; c.duration = Math.min(src / v, maxClipDuration(c, m)); }) })) }] : []),
         ...(clip.type !== 'audio' ? [{ label: 'Reset transform', action: () => st.applyToSelection((c) => { if (c.transform) { c.transform = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }; } }) }] : []),
         ...(clip.color ? [{ label: 'Reset color', action: () => st.resetColor() }] : []),
+        { label: clip.disabled ? 'Enable clip' : 'Disable clip', key: 'Shift+E', action: () => st.toggleClipsEnabled() },
+        { label: 'Mark In/Out to clip', key: 'X', action: () => st.markClip() },
         null,
         { label: 'Delete', key: 'Del', danger: true, action: () => st.deleteSelection(false) },
         { label: 'Ripple delete', key: 'Shift+Del', danger: true, action: () => st.deleteSelection(true) },
@@ -357,6 +362,7 @@ export default function Timeline() {
       const track = row && row.track;
       setMenu({ x: e.clientX, y: e.clientY, items: [
         { label: 'Paste here', key: 'Ctrl+V', disabled: !useStore.getState().clipboard, action: () => { st.setPlayhead(t); st.paste(); } },
+        { label: 'Paste insert here', key: 'Ctrl+Shift+V', disabled: !useStore.getState().clipboard, action: () => { st.setPlayhead(t); st.pasteInsert(); } },
         { label: 'Move playhead here', action: () => st.setPlayhead(t) },
         ...(track ? [{ label: `Select all on ${track.name}`, action: () => st.selectAllOnTrack(track.id) }] : []),
         null,
@@ -404,7 +410,7 @@ export default function Timeline() {
         <IconButton icon="cursor" title="Select tool (V)" active={tool === 'select'} onClick={() => st.setTool('select')} />
         <IconButton icon="cut" title="Blade tool (B) — click a clip to cut" active={tool === 'blade'} onClick={() => st.setTool('blade')} />
         <span className="sep" />
-        <IconButton icon="cut" label="Split" title="Split at playhead (S)" onClick={() => st.splitAt(playhead)} />
+        <IconButton icon="cut" label="Cut" title="Cut at playhead (C)" onClick={() => st.splitAt(playhead)} />
         <IconButton icon="trash" title="Delete (Del) · Ripple delete (Shift+Del)" onClick={() => st.deleteSelection()} disabled={!selection.length} />
         <IconButton icon="dup" title="Duplicate (Ctrl+D)" onClick={() => st.duplicateSelection()} disabled={!selection.length} />
         <span className="sep" />
@@ -420,6 +426,7 @@ export default function Timeline() {
         <input className="zoom-slider" type="range" min="0" max="1" step="0.001" value={Math.log(zoom / 4) / Math.log(200)} onChange={(e) => st.setZoom(4 * Math.pow(200, +e.target.value))} aria-label="Timeline zoom" />
         <IconButton icon="zoomin" title="Zoom in (+)" onClick={() => zoomBy(1.3)} />
         <IconButton icon="fit" title="Zoom to fit (Shift+Z)" onClick={fit} />
+        <button className="icon-btn kbd-btn" title="Keyboard shortcuts (?)" onClick={() => st.setDialog('shortcuts')}>?</button>
       </div>
       <div className={'tl-scroll ' + (tool === 'blade' ? 'blade ' : '') + (dragKind === 'move' ? 'moving' : '')} ref={scrollRef}
         onPointerDown={onBackgroundDown} onContextMenu={(e) => openMenu(e, null)}
@@ -428,6 +435,12 @@ export default function Timeline() {
           <div className="tl-ruler-row" style={{ height: RULER_H }}>
             <div className="tl-corner" style={{ width: HEADER_W }}>{fmtTime(playhead, fps)}</div>
             <div className="tl-ruler" style={{ width: totalW }} onPointerDown={scrub}>
+              {(project.markIn != null || project.markOut != null) && (
+                <div className="io-range" title="In/Out range (export) · Alt+X to clear" style={{ left: (project.markIn ?? 0) * zoom, width: Math.max(2, ((project.markOut ?? duration) - (project.markIn ?? 0)) * zoom) }}>
+                  {project.markIn != null && <span className="io-in">In</span>}
+                  {project.markOut != null && <span className="io-out">Out</span>}
+                </div>
+              )}
               {ticks.map((t) => (
                 <React.Fragment key={t.toFixed(4)}>
                   <div className="tick" style={{ left: t * zoom }}><span>{fmtRuler(t, step)}</span></div>
@@ -461,6 +474,7 @@ export default function Timeline() {
           <div className="playhead" style={{ left: HEADER_W + playhead * zoom }}>
             <div className="ph-head" onPointerDown={scrub} title={fmtTime(playhead, fps)} />
           </div>
+          {(project.markIn != null || project.markOut != null) && <div className="io-shade" style={{ left: HEADER_W + (project.markIn ?? 0) * zoom, width: Math.max(2, ((project.markOut ?? duration) - (project.markIn ?? 0)) * zoom) }} />}
           {snapLine !== null && <div className="snap-line" style={{ left: HEADER_W + snapLine * zoom }} />}
           {marquee && <div className="marquee" style={{ left: HEADER_W + marquee.x0, top: marquee.y0, width: marquee.x1 - marquee.x0, height: marquee.y1 - marquee.y0 }} />}
           {ghost && ghost.trackId === 'new' && <div className="ghost-new" style={{ left: HEADER_W + ghost.start * zoom, top: ghost.zone === 'top' ? RULER_H : rowsBottom, width: Math.max(4, ghost.width * zoom) }}>{ghost.label}</div>}
@@ -510,13 +524,14 @@ const Clip = React.memo(function Clip({ clip, media, zoom, height, selected, onP
   }
   const hasFx = (clip.color && (!isIdentityColor(clip.color) || clip.color.blur > 0)) || (clip.mask && clip.mask.type && clip.mask.type !== 'none');
   return (
-    <div className={`clip ${clip.type} ${selected ? 'selected' : ''}`} style={{ left, width }} onPointerDown={(e) => onPointerDown(e, clip, 'move')} onContextMenu={(e) => onContextMenu(e, clip)}
+    <div className={`clip ${clip.type} ${selected ? 'selected' : ''} ${clip.disabled ? 'disabled' : ''}`} style={{ left, width }} onPointerDown={(e) => onPointerDown(e, clip, 'move')} onContextMenu={(e) => onContextMenu(e, clip)}
       title={`${clip.name}\n${fmtShort(clip.start)} → ${fmtShort(clip.start + clip.duration)} (${fmtShort(clip.duration)})${clip.speed !== 1 ? `\nSpeed ${clip.speed}×` : ''}\nDrag edges to trim · Alt+drag = ripple trim · right-click for more`}>
       <div className="clip-label">
         {clip.type === 'text' && <Icon name={clip.caption ? 'captions' : 'text'} size={12} />}
         <span>{clip.type === 'text' ? clip.text.content.split('\n')[0] : clip.name}</span>
         {clip.speed !== 1 && <em>{clip.speed}×</em>}
         {hasFx && <em title="Color graded / masked">fx</em>}
+        {clip.disabled && <em title="Disabled — Shift+E to enable">off</em>}
       </div>
       {tiles && <div className="clip-thumbs strip" style={{ height: thumbH }}>{tiles}</div>}
       {bg && <div className="clip-thumbs" style={bg} />}

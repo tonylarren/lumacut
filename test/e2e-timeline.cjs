@@ -131,9 +131,9 @@ const check = (ok, msg) => { console.log(`${ok ? '  ✓' : '  ✗'} ${msg}`); if
   await S(() => { const s = window.__lumacutStore.getState(); const c = s.project.clips.find((x) => x.name === 'src_music.mp3'); s.select([c.id]); });
   const m0 = (await state()).clips.find((c) => c.name === 'src_music.mp3').start;
   await win.click('.viewer-stage', { position: { x: 5, y: 5 } });
-  await win.keyboard.press('.'); await win.keyboard.press('Shift+.');
+  await win.keyboard.press('.'); await win.keyboard.press('>');
   const m1 = (await state()).clips.find((c) => c.name === 'src_music.mp3').start;
-  check(Math.abs(m1 - m0 - 11 / 30) < 1e-3, `"." / Shift+"." nudge by 1 and 10 frames (${m0} → ${m1})`);
+  check(Math.abs(m1 - m0 - 11 / 30) < 1e-3, `"." / ">" nudge by 1 and 10 frames (${m0} → ${m1})`);
   await S(() => window.__lumacutStore.getState().setPlayhead(0));
   await win.keyboard.press('ArrowDown');
   s = await state(); check(s.playhead > 0 && s.clips.some((c) => Math.abs(c.start - s.playhead) < 1e-3 || Math.abs(c.start + c.duration - s.playhead) < 1e-3), `↓ jumps to the next edit (${s.playhead.toFixed(2)})`);
@@ -145,6 +145,85 @@ const check = (ok, msg) => { console.log(`${ok ? '  ✓' : '  ✗'} ${msg}`); if
   await S(() => { window.__lumacutStore.getState().select([]); window.__lumacutStore.getState().setPlayhead(4); });
   await win.waitForTimeout(400);
   await win.screenshot({ path: path.join(shots, 'ui_timeline.png') });
+
+  // ------------------------------------------------------------------ keyboard shortcuts
+  console.log('Shortcuts');
+  const setup = () => S(() => {
+    const s = window.__lumacutStore.getState(); const p = s.project;
+    const vid = p.media.find((m) => m.name === 'src_video.mp4'), red = p.media.find((m) => m.name === 'src_red.mp4'), mus = p.media.find((m) => m.name === 'src_music.mp3');
+    window.__lumacutStore.setState({ project: { ...p, clips: [], markIn: null, markOut: null }, selection: [] });
+    const v1 = window.__lumacutStore.getState().project.tracks.filter((t) => t.type === 'video').slice(-1)[0].id;
+    const a1 = window.__lumacutStore.getState().project.tracks.find((t) => t.type === 'audio').id;
+    s.placeMedia([vid.id, red.id], v1, 0); // A: 0–6, B: 6–14
+    s.placeMedia([mus.id], a1, 0);
+    window.__lumacutStore.getState().select([]);
+  });
+  const clipsBy = async () => { const st2 = await state(); const by = {}; for (const c of st2.clips) (by[c.name] = by[c.name] || []).push(c); return { st: st2, by }; };
+  const key = async (k) => { await win.click('.viewer-stage', { position: { x: 5, y: 5 } }).catch(() => {}); await win.keyboard.press(k); await win.waitForTimeout(80); };
+  const at = (t) => S((t) => window.__lumacutStore.getState().setPlayhead(t), t);
+  const sel = (name) => S((n) => { const s = window.__lumacutStore.getState(); s.select(s.project.clips.filter((c) => c.name === n).map((c) => c.id)); }, name);
+
+  await setup(); await at(2); await key('c');
+  let r = await clipsBy();
+  check(r.st.clips.length === 5, `C with nothing selected cuts every clip under the playhead (${r.st.clips.length} clips)`);
+  await setup(); await at(2); await sel('src_video.mp4'); await key('c');
+  r = await clipsBy(); check(r.by['src_video.mp4'].length === 2 && r.by['src_music.mp3'].length === 1, 'C with a selection cuts only the selected clip');
+  await setup(); await at(2); await sel('src_video.mp4'); await key('Shift+C');
+  r = await clipsBy(); check(r.st.clips.length === 5, 'Shift+C cuts all tracks even with a selection');
+  await setup(); await at(1.5); await sel('src_video.mp4'); await key('q');
+  r = await clipsBy(); let A = r.by['src_video.mp4'][0], B = r.by['src_red.mp4'][0];
+  check(A.start === 0 && Math.abs(A.duration - 4.5) < 1e-3 && Math.abs(A.in - 1.5) < 1e-3 && Math.abs(B.start - 4.5) < 1e-3, `Q ripple-trims the start and closes the gap (A ${A.start}+${A.duration}, in ${A.in}; B at ${B.start})`);
+  await setup(); await at(3); await sel('src_video.mp4'); await key('w');
+  r = await clipsBy(); A = r.by['src_video.mp4'][0]; B = r.by['src_red.mp4'][0];
+  check(Math.abs(A.duration - 3) < 1e-3 && Math.abs(B.start - 3) < 1e-3, `W ripple-trims the end and closes the gap (A ${A.duration}s, B at ${B.start})`);
+  await setup(); await at(3); await sel('src_video.mp4'); await key('Shift+W');
+  r = await clipsBy(); check(Math.abs(r.by['src_video.mp4'][0].duration - 3) < 1e-3 && Math.abs(r.by['src_red.mp4'][0].start - 6) < 1e-3, 'Shift+W trims the end and leaves the gap');
+  await setup(); await sel('src_red.mp4'); await key('Control+x');
+  r = await clipsBy(); check(!r.by['src_red.mp4'], 'Ctrl+X cuts the clip to the clipboard');
+  await at(1); await key('Control+Shift+v');
+  r = await clipsBy(); B = r.by['src_red.mp4'] && r.by['src_red.mp4'][0];
+  const vids = (r.by['src_video.mp4'] || []).sort((x, y) => x.start - y.start);
+  check(B && Math.abs(B.start - 1) < 1e-3 && vids.length === 2 && Math.abs(vids[1].start - 9) < 1e-3, `Ctrl+Shift+V inserts at the playhead and pushes the rest right (pasted at ${B && B.start}, rest moved to ${vids[1] && vids[1].start})`);
+  await setup(); await at(7); await key('d');
+  r = await clipsBy(); check(r.st.selection.length === 2, 'D selects the clips under the playhead');
+  await setup(); await sel('src_video.mp4'); await key('Alt+ArrowUp');
+  r = await clipsBy(); check(r.st.tracks.find((t) => t.id === r.by['src_video.mp4'][0].trackId).name === 'V2', 'Alt+↑ moves the clip to the track above');
+  await key('Alt+ArrowDown'); r = await clipsBy(); check(r.st.tracks.find((t) => t.id === r.by['src_video.mp4'][0].trackId).name === 'V1', 'Alt+↓ moves it back down');
+  await key('Shift+E');
+  const dis = await S(() => window.__lumacutStore.getState().project.clips.find((c) => c.name === 'src_video.mp4').disabled);
+  check(dis === true && await win.locator('.clip.disabled').count() === 1, 'Shift+E disables the clip (shown greyed out)');
+  await key('Shift+E');
+  await setup(); await at(1); await key('i'); await at(3); await key('o');
+  let pj = await S(() => { const p = window.__lumacutStore.getState().project; return [p.markIn, p.markOut]; });
+  check(pj[0] === 1 && pj[1] === 3 && await win.locator('.io-range').count() === 1, `I / O set the In/Out range (${pj})`);
+  await sel('src_red.mp4'); await key('x');
+  pj = await S(() => { const p = window.__lumacutStore.getState().project; return [p.markIn, p.markOut]; });
+  check(pj[0] === 6 && Math.abs(pj[1] - 14) < 1e-3, `X marks the selected clip (${pj})`);
+  await key('Control+e'); await win.waitForSelector('.modal');
+  check(await win.locator('.modal .seg button.active:has-text("In / Out")').count() === 1, 'Export defaults to the In/Out range');
+  await key('Escape'); await key('Alt+x');
+  pj = await S(() => { const p = window.__lumacutStore.getState().project; return [p.markIn, p.markOut]; });
+  check(pj[0] == null && pj[1] == null, 'Alt+X clears In/Out');
+  // AZERTY: "[" is AltGr (Ctrl+Alt) + 5, "." needs Shift — both must still work
+  await setup(); await at(2); await sel('src_video.mp4');
+  await S(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', ctrlKey: true, altKey: true, bubbles: true })));
+  r = await clipsBy(); check(Math.abs(r.by['src_video.mp4'][0].start - 2) < 1e-3, 'AZERTY AltGr+[ trims start to playhead');
+  await sel('src_music.mp3'); // free space after it on A1
+  const s0 = r.by['src_music.mp3'][0].start;
+  await S(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: '.', shiftKey: true, bubbles: true })));
+  r = await clipsBy(); check(Math.abs(r.by['src_music.mp3'][0].start - s0 - 1 / 30) < 1e-3, 'AZERTY Shift+. nudges 1 frame (not 10)');
+  await S(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: '>', shiftKey: true, bubbles: true })));
+  r = await clipsBy(); check(Math.abs(r.by['src_music.mp3'][0].start - s0 - 11 / 30) < 1e-3, '> nudges 10 frames');
+  await key('?');
+  check(await win.locator('.modal:has-text("Keyboard shortcuts")').count() === 1, '? opens the shortcuts sheet');
+  await win.fill('.sc-search', 'ripple');
+  await win.waitForTimeout(150);
+  await win.screenshot({ path: path.join(shots, 'ui_shortcuts.png') });
+  await win.fill('.sc-search', '');
+  await win.waitForTimeout(150);
+  await win.screenshot({ path: path.join(shots, 'ui_shortcuts_all.png') });
+  await win.keyboard.press('Escape');
+  check(await win.locator('.modal').count() === 0, 'Esc closes it');
 
   await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.__forceClose = true; w.close(); });
   await app.close().catch(() => {});

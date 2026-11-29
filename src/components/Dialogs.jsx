@@ -5,6 +5,7 @@ import { EXPORT_FORMATS, ENCODERS } from '../lib/exportGraph.js';
 import { runExportJob } from '../lib/exportRunner.js';
 import { RESOLUTIONS, FRAME_RATES, projectDuration, fmtTime } from '../lib/model.js';
 import { COLOR_SPACES } from '../lib/hdr.js';
+import { SHORTCUTS, prettyKey } from '../lib/shortcuts.js';
 
 
 export function ExportDialog() {
@@ -12,7 +13,9 @@ export function ExportDialog() {
   const close = () => useStore.getState().setDialog(null);
   const duration = projectDuration(project);
   const hdrProject = (project.colorSpace || 'sdr') !== 'sdr';
-  const [opts, setOpts] = useState({ format: hdrProject ? 'mp4-hdr' : 'mp4', quality: 'high', encoder: 'cpu', scale: 1, range: 'all', rangeStart: 0, rangeEnd: duration });
+  const hasMarks = project.markIn != null || project.markOut != null;
+  const markA = project.markIn ?? 0, markB = project.markOut ?? duration;
+  const [opts, setOpts] = useState({ format: hdrProject ? 'mp4-hdr' : 'mp4', quality: 'high', encoder: 'cpu', scale: 1, range: hasMarks ? 'custom' : 'all', rangeStart: hasMarks ? markA : 0, rangeEnd: hasMarks ? markB : duration });
   const [state, setState] = useState({ phase: 'idle', progress: 0, output: null, error: null });
   const fmt = EXPORT_FORMATS.find((f) => f.id === opts.format);
   const set = (k, v) => setOpts((o) => ({ ...o, [k]: v }));
@@ -51,7 +54,7 @@ export function ExportDialog() {
         </select></Field>}
         <Field label="Quality"><div className="seg">{['high', 'medium', 'low'].map((q) => <button key={q} className={opts.quality === q ? 'active' : ''} onClick={() => set('quality', q)}>{q}</button>)}</div></Field>
         {fmt.video && ['mp4', 'mp4-hevc', 'mov'].includes(fmt.id) && <Field label="Encoder"><select value={opts.encoder} onChange={(e) => set('encoder', e.target.value)}>{ENCODERS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></Field>}
-        <Field label="Range"><div className="seg"><button className={opts.range === 'all' ? 'active' : ''} onClick={() => set('range', 'all')}>Whole timeline</button><button className={opts.range === 'custom' ? 'active' : ''} onClick={() => setOpts((o) => ({ ...o, range: 'custom', rangeEnd: o.rangeEnd || duration }))}>Custom</button></div></Field>
+        <Field label="Range"><div className="seg"><button className={opts.range === 'all' ? 'active' : ''} onClick={() => set('range', 'all')}>Whole timeline</button>{hasMarks && <button className={opts.range === 'custom' && opts.rangeStart === markA && opts.rangeEnd === markB ? 'active' : ''} onClick={() => setOpts((o) => ({ ...o, range: 'custom', rangeStart: markA, rangeEnd: markB }))}>In / Out</button>}<button className={opts.range === 'custom' && !(hasMarks && opts.rangeStart === markA && opts.rangeEnd === markB) ? 'active' : ''} onClick={() => setOpts((o) => ({ ...o, range: 'custom', rangeEnd: o.rangeEnd || duration }))}>Custom</button></div></Field>
         {opts.range === 'custom' && <Field label="In / Out (s)"><input type="number" min="0" step="0.1" value={opts.rangeStart} onChange={(e) => set('rangeStart', +e.target.value)} /><input type="number" min="0" step="0.1" value={opts.rangeEnd} onChange={(e) => set('rangeEnd', +e.target.value)} /><button className="chip" onClick={() => set('rangeStart', useStore.getState().playhead)}>In = playhead</button></Field>}
         {fmt.hdr && <p className="hint">10-bit BT.2020 {project.colorSpace === 'pq' ? 'PQ with HDR10 metadata (mastering display ' + (project.hdrPeak || 1000) + ' nits, MaxCLL/MaxFALL)' : 'HLG'} · encoded on the CPU (x265 / libvpx).</p>}
         <p className="hint">Duration {fmtTime(opts.range === 'custom' ? Math.max(0, opts.rangeEnd - opts.rangeStart) : duration, project.fps)} · {project.fps} fps{opts.encoder !== 'cpu' ? ' · GPU encoders require a supported graphics card and driver' : ''}</p>
@@ -88,6 +91,35 @@ export function SettingsDialog() {
         {v.colorSpace !== 'sdr' && <Field label="HDR peak"><select value={v.hdrPeak} onChange={(e) => setV({ ...v, hdrPeak: +e.target.value })}>{[600, 1000, 2000, 4000].map((n) => <option key={n} value={n}>{n} nits (mastering display)</option>)}</select></Field>}
         <p className="hint">{v.colorSpace === 'sdr' ? 'SDR timeline: HDR footage (iPhone, Sony, Canon, DJI…) is tone mapped automatically.' : 'HDR timeline: BT.2020 at 10 bits. SDR clips, images and titles are placed at the 203-nit reference white (ITU-R BT.2408). Export as HDR (HEVC/VP9 10-bit) or as tone-mapped SDR.'}</p>
         <p className="hint">Clip positions are in project pixels; changing the aspect ratio keeps media fitted to the new frame.</p>
+      </div>
+    </Modal>
+  );
+}
+
+export function ShortcutsDialog() {
+  const close = () => useStore.getState().setDialog(null);
+  const [q, setQ] = useState('');
+  const groups = [...new Set(SHORTCUTS.map((s) => s.group))];
+  const match = (s) => !q || (s.label + ' ' + s.keys.join(' ')).toLowerCase().includes(q.toLowerCase());
+  return (
+    <Modal title="Keyboard shortcuts" onClose={close} width={760} footer={<><span className="hint">Tip: shortcuts work on QWERTY and AZERTY keyboards; punctuation keys also have letter / arrow alternatives.</span><div className="spacer" /><button className="btn" onClick={close}>Close</button></>}>
+      <input className="sc-search" autoFocus placeholder="Search shortcuts…" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="sc-grid">
+        {groups.map((g) => {
+          const items = SHORTCUTS.filter((s) => s.group === g && match(s));
+          if (!items.length) return null;
+          return (
+            <div key={g} className="sc-group">
+              <div className="subhead">{g}</div>
+              {items.map((s) => (
+                <div key={s.label} className="sc-row">
+                  <span className="sc-label">{s.label}</span>
+                  <span className="sc-keys">{s.keys.map((k, i) => <React.Fragment key={k}>{i > 0 && <i>or</i>}<kbd>{prettyKey(k)}</kbd></React.Fragment>)}</span>
+                </div>
+              ))}
+            </div>
+          );
+        })}
       </div>
     </Modal>
   );

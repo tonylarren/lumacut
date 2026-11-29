@@ -129,6 +129,12 @@ check(rmsK[0] < -80 && rmsK[1] < -80, `volume keyframe hold-at-0 mutes after 1s 
 const rmsK0 = channelRms(fx, 3.05, 0.2); check(rmsK0[0] > -40, `volume keyframe audible at start (${rmsK0[0]} dB)`);
 for (const t of [0.5, 1, 2, 3.4, 3.7, 7]) ff(['-ss', String(t), '-i', fx, '-frames:v', '1', path.join(out, `fx_${t}.png`)]);
 
+{ // disabled clips are skipped by the export
+  const dp = JSON.parse(JSON.stringify(p)); dp.clips.find((c) => c.type === 'image').disabled = true;
+  const { args } = buildExport(dp, { format: 'mp4', output: 'x.mp4' }, assets1);
+  check(!args.includes(files.image) && buildExport(p, { format: 'mp4', output: 'x.mp4' }, assets1).args.includes(files.image), 'disabled clips are left out of the export');
+}
+
 // ------------------------------------------------------------------ project 3: HDR
 console.log('HDR (PQ source, HDR10/HLG projects, tone mapping)');
 const NITS = [0.5, 10, 100, 203, 1000];

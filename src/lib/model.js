@@ -32,6 +32,7 @@ export function newProject() {
     clips: [],
     markers: [],
     masterVolume: 1,
+    markIn: null, markOut: null, // In/Out marks (export range)
     colorSpace: 'sdr', // 'sdr' | 'pq' (HDR10) | 'hlg'
     hdrPeak: 1000,      // HDR mastering peak (nits)
   };
@@ -51,6 +52,7 @@ export const isVisual = (c) => c.type === 'video' || c.type === 'image' || c.typ
 export const hasAudio = (c, media) => (c.type === 'audio') || (c.type === 'video' && media && media.hasAudio);
 export const clipEnd = (c) => c.start + c.duration;
 export const projectDuration = (p) => p.clips.reduce((m, c) => Math.max(m, clipEnd(c)), 0);
+export const isActive = (c) => !c.disabled;
 
 /** Visual layers bottom -> top: videoTracks reversed (bottom track first). */
 export function visualTrackOrder(project) {
