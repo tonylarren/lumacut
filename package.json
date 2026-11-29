@@ -13,9 +13,9 @@
     "test": "node test/export.test.mjs",
     "test:e2e": "vite build && node test/e2e.cjs",
     "fetch-ffmpeg": "node scripts/fetch-ffmpeg.js",
-    "dist:win": "vite build && node scripts/fetch-ffmpeg.js win32 x64 && node scripts/fetch-whisper.js && electron-builder --win --x64",
-    "dist:linux": "vite build && node scripts/fetch-ffmpeg.js linux x64 && electron-builder --linux --x64",
-    "dist:mac": "vite build && node scripts/fetch-ffmpeg.js darwin arm64 && electron-builder --mac --arm64",
+    "dist:win": "vite build && node scripts/fetch-ffmpeg.js win32 x64 && node scripts/fetch-whisper.js && electron-builder --win --x64 --publish never",
+    "dist:linux": "vite build && node scripts/fetch-ffmpeg.js linux x64 && electron-builder --linux --x64 --publish never",
+    "dist:mac": "vite build && node scripts/fetch-ffmpeg.js darwin arm64 && electron-builder --mac --arm64 --publish never",
     "fetch-whisper": "node scripts/fetch-whisper.js"
   },
   "dependencies": {},
