@@ -29,14 +29,150 @@ export function colorMatrix(c) {
 }
 
 const near = (a, b) => Math.abs(a - b) < 1e-4;
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+// ---------------- Wheels (lift / gamma / gain) ----------------
+export const defaultWheel = () => ({ x: 0, y: 0, m: 0 });
+/** Hue direction (unit RGB offset, zero mean) for a wheel puck at angle a (0 = red, CCW). */
+function wheelVector(w) {
+  const amt = Math.min(1, Math.hypot(w.x, w.y));
+  if (amt < 1e-6) return [0, 0, 0];
+  const a = Math.atan2(w.y, w.x);
+  const rgb = [0, 2.0944, 4.18879].map((o) => Math.cos(a - o)); // cosine hue wheel, mean 0
+  return rgb.map((v) => v * amt);
+}
+function wheelParams(c) {
+  const L = c.lift || defaultWheel(), G = c.gamma || defaultWheel(), K = c.gain || defaultWheel();
+  const lv = wheelVector(L), gv = wheelVector(G), kv = wheelVector(K);
+  return {
+    lift: lv.map((v) => L.m * 0.5 + v * 0.25),
+    gamma: gv.map((v) => Math.exp(G.m * 1.0 + v * 0.6)),
+    gain: kv.map((v) => Math.max(0, 1 + K.m + v * 0.5)),
+  };
+}
+
+// ---------------- Curves ----------------
+export const defaultCurves = () => ({ m: [[0, 0], [1, 1]], r: [[0, 0], [1, 1]], g: [[0, 0], [1, 1]], b: [[0, 0], [1, 1]] });
+const isIdentityCurve = (pts) => !pts || (pts.length === 2 && near(pts[0][0], 0) && near(pts[0][1], 0) && near(pts[1][0], 1) && near(pts[1][1], 1));
+/** Monotone cubic (Fritsch–Carlson) interpolation through points -> evaluator. */
+export function curveFn(points) {
+  const p = (points || [[0, 0], [1, 1]]).slice().sort((a, b) => a[0] - b[0]);
+  const n = p.length;
+  if (n < 2) return (x) => x;
+  const xs = p.map((q) => q[0]), ys = p.map((q) => q[1]);
+  const d = [], m = new Array(n);
+  for (let i = 0; i < n - 1; i++) d.push((ys[i + 1] - ys[i]) / Math.max(1e-6, xs[i + 1] - xs[i]));
+  m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(d[i]) < 1e-9) { m[i] = 0; m[i + 1] = 0; continue; }
+    const a = m[i] / d[i], b = m[i + 1] / d[i], h = a * a + b * b;
+    if (h > 9) { const t = 3 / Math.sqrt(h); m[i] = t * a * d[i]; m[i + 1] = t * b * d[i]; }
+  }
+  return (x) => {
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[n - 1]) return ys[n - 1];
+    let i = 0; while (i < n - 2 && x > xs[i + 1]) i++;
+    const h = xs[i + 1] - xs[i], t = (x - xs[i]) / h, t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
+  };
+}
+
+// ---------------- .cube LUT files ----------------
+export function parseCube(text) {
+  let size = 0; const data = []; let dmin = [0, 0, 0], dmax = [1, 1, 1];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line[0] === '#') continue;
+    if (/^LUT_3D_SIZE/i.test(line)) { size = parseInt(line.split(/\s+/)[1], 10); continue; }
+    if (/^DOMAIN_MIN/i.test(line)) { dmin = line.split(/\s+/).slice(1).map(Number); continue; }
+    if (/^DOMAIN_MAX/i.test(line)) { dmax = line.split(/\s+/).slice(1).map(Number); continue; }
+    if (/^(TITLE|LUT_1D_SIZE|LUT_3D_INPUT_RANGE)/i.test(line)) { if (/^LUT_1D/i.test(line)) throw new Error('1D LUTs are not supported'); continue; }
+    const v = line.split(/\s+/).map(Number);
+    if (v.length >= 3 && v.every((x) => !isNaN(x))) data.push(v[0], v[1], v[2]);
+  }
+  if (!size || data.length !== size * size * size * 3) throw new Error('Invalid .cube file (expected a 3D LUT)');
+  return { size, data: Float32Array.from(data), dmin, dmax };
+}
+/** Trilinear sample of a parsed LUT (r fastest). */
+export function sampleLut(lut, r, g, b, out) {
+  const N = lut.size, d = lut.data;
+  const f = (v, i) => clamp01((v - lut.dmin[i]) / ((lut.dmax[i] - lut.dmin[i]) || 1)) * (N - 1);
+  const x = f(r, 0), y = f(g, 1), z = f(b, 2);
+  const x0 = Math.floor(x), y0 = Math.floor(y), z0 = Math.floor(z);
+  const x1 = Math.min(N - 1, x0 + 1), y1 = Math.min(N - 1, y0 + 1), z1 = Math.min(N - 1, z0 + 1);
+  const fx = x - x0, fy = y - y0, fz = z - z0;
+  for (let ch = 0; ch < 3; ch++) {
+    const at = (i, j, k) => d[(i + j * N + k * N * N) * 3 + ch];
+    const c00 = at(x0, y0, z0) * (1 - fx) + at(x1, y0, z0) * fx, c10 = at(x0, y1, z0) * (1 - fx) + at(x1, y1, z0) * fx;
+    const c01 = at(x0, y0, z1) * (1 - fx) + at(x1, y0, z1) * fx, c11 = at(x0, y1, z1) * (1 - fx) + at(x1, y1, z1) * fx;
+    out[ch] = (c00 * (1 - fy) + c10 * fy) * (1 - fz) + (c01 * (1 - fy) + c11 * fy) * fz;
+  }
+  return out;
+}
+
+// ---------------- Full grade -> one baked 3D LUT ----------------
 export function isIdentityColor(c) {
   if (!c) return true;
   const m = colorMatrix(c);
   const id = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  return m.every((v, i) => near(v, id[i])) && near(c.contrast ?? 1, 1) && !(c.blur > 0);
+  const w = (x) => !x || (near(x.x, 0) && near(x.y, 0) && near(x.m, 0));
+  const cv = c.curves || {};
+  return m.every((v, i) => near(v, id[i])) && near(c.contrast ?? 1, 1) && w(c.lift) && w(c.gamma) && w(c.gain)
+    && isIdentityCurve(cv.m) && isIdentityCurve(cv.r) && isIdentityCurve(cv.g) && isIdentityCurve(cv.b)
+    && !(c.lut && c.lut.path && (c.lut.intensity ?? 1) > 0);
 }
 
-/** SVG filter markup for preview; ids are referenced from canvas ctx.filter = url(#id). */
+/** Returns fn(r,g,b,out) applying the whole grade (inputs/outputs 0..1). */
+export function gradeFn(c, userLut) {
+  const m = colorMatrix(c);
+  const k = c.contrast ?? 1;
+  const { lift, gamma, gain } = wheelParams(c);
+  const cv = c.curves || {};
+  const cm = isIdentityCurve(cv.m) ? null : curveFn(cv.m);
+  const cc = ['r', 'g', 'b'].map((ch) => (isIdentityCurve(cv[ch]) ? null : curveFn(cv[ch])));
+  const lutI = userLut && c.lut ? (c.lut.intensity ?? 1) : 0;
+  const tmp = [0, 0, 0];
+  return (r, g, b, out) => {
+    let v0 = clamp01(m[0] * r + m[1] * g + m[2] * b), v1 = clamp01(m[3] * r + m[4] * g + m[5] * b), v2 = clamp01(m[6] * r + m[7] * g + m[8] * b);
+    const v = [v0, v1, v2];
+    for (let i = 0; i < 3; i++) {
+      let x = clamp01((v[i] - 0.5) * k + 0.5);
+      x = clamp01(gain[i] * (x + lift[i] * (1 - x)));
+      x = Math.pow(x, 1 / gamma[i]);
+      if (cm) x = clamp01(cm(x));
+      if (cc[i]) x = clamp01(cc[i](x));
+      v[i] = x;
+    }
+    if (lutI > 0) {
+      sampleLut(userLut, v[0], v[1], v[2], tmp);
+      for (let i = 0; i < 3; i++) v[i] = clamp01(v[i] + (tmp[i] - v[i]) * lutI);
+    }
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+    return out;
+  };
+}
+
+/** Bake a clip's grade into an N^3 LUT (Float32Array, r fastest). */
+export function bakeLut(c, userLut, N = 33) {
+  const fn = gradeFn(c, userLut);
+  const data = new Float32Array(N * N * N * 3);
+  const out = [0, 0, 0];
+  let o = 0;
+  for (let b = 0; b < N; b++) for (let g = 0; g < N; g++) for (let r = 0; r < N; r++) {
+    fn(r / (N - 1), g / (N - 1), b / (N - 1), out);
+    data[o++] = out[0]; data[o++] = out[1]; data[o++] = out[2];
+  }
+  return { size: N, data };
+}
+export function cubeText(lut) {
+  const lines = ['TITLE "LumaCut grade"', `LUT_3D_SIZE ${lut.size}`];
+  const d = lut.data;
+  for (let i = 0; i < d.length; i += 3) lines.push(`${d[i].toFixed(6)} ${d[i + 1].toFixed(6)} ${d[i + 2].toFixed(6)}`);
+  return lines.join('\n') + '\n';
+}
+
+/** SVG filter markup (used for the filter-preset swatches). */
 export function svgFilter(id, c) {
   const m = colorMatrix(c);
   const k = c.contrast ?? 1;
@@ -48,24 +184,15 @@ export function svgFilter(id, c) {
     `</filter>`;
 }
 
-const f = (n) => Number(n.toFixed(5));
-/** FFmpeg filter chain (input must be rgba). */
-export function ffmpegColorFilters(c) {
-  if (!c) return [];
-  const out = [];
-  const m = colorMatrix(c);
-  const id = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  if (!m.every((v, i) => near(v, id[i]))) {
-    out.push(`colorchannelmixer=rr=${f(m[0])}:rg=${f(m[1])}:rb=${f(m[2])}:gr=${f(m[3])}:gg=${f(m[4])}:gb=${f(m[5])}:br=${f(m[6])}:bg=${f(m[7])}:bb=${f(m[8])}`);
-  }
-  const k = c.contrast ?? 1;
-  if (!near(k, 1)) {
-    const e = `clip(val*${f(k)}+${f(127.5 * (1 - k))},0,255)`;
-    out.push(`lutrgb=r='${e}':g='${e}':b='${e}'`);
-  }
-  if (c.blur > 0) out.push(`gblur=sigma=${f(c.blur)}`);
-  return out;
+// ---------------- Chroma key (shared constants) ----------------
+export const defaultKey = () => ({ enabled: false, color: '#00b140', similarity: 0.12, blend: 0.08, spill: 0.6 });
+/** BT.601 limited-range chroma of an sRGB hex color, as used by FFmpeg's chromakey filter. */
+export function keyUV(hex) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return [-0.148223 * r - 0.290993 * g + 0.439216 * b + 128, 0.439216 * r - 0.367788 * g - 0.071427 * b + 128];
 }
+export const isGreenish = (hex) => { const n = parseInt(hex.replace('#', ''), 16); return ((n >> 8) & 255) >= (n & 255); };
 
 /** One-click looks, CapCut style. */
 export const FILTER_PRESETS = [

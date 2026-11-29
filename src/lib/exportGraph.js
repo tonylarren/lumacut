@@ -1,7 +1,9 @@
-// Builds an FFmpeg command (inputs + filter_complex graph + encoder args) from a project.
+// Builds an FFmpeg command (inputs + filter_complex script + helper files) from a project.
 import { isVisual, projectDuration, visualTrackOrder } from './model.js';
-import { ffmpegColorFilters } from './color.js';
-import { ffmpegSlideExpr } from './animation.js';
+import { isIdentityColor, bakeLut, cubeText, isGreenish } from './color.js';
+import { clipAnim, kfAst, WIPE_EDGE } from './animation.js';
+import { E, evaluate, toFF, isConst } from './expr.js';
+import { hasMask } from './mask.js';
 
 export const EXPORT_FORMATS = [
   { id: 'mp4', name: 'MP4 (H.264)', ext: 'mp4', video: true },
@@ -11,6 +13,7 @@ export const EXPORT_FORMATS = [
   { id: 'gif', name: 'Animated GIF', ext: 'gif', video: true, noAudio: true },
   { id: 'mp3', name: 'Audio only · MP3', ext: 'mp3', video: false },
   { id: 'wav', name: 'Audio only · WAV', ext: 'wav', video: false },
+  { id: 'wav16k', name: 'Speech WAV (16 kHz mono)', ext: 'wav', video: false, hidden: true },
 ];
 export const ENCODERS = [
   { id: 'cpu', name: 'CPU (x264/x265) — best compatibility' },
@@ -30,20 +33,70 @@ function atempoChain(speed) {
   return out;
 }
 
-/** Fitted (contain) size of media in frame, times clip scale. */
-export function clipBox(clip, media, W, H) {
-  const mw = media.width || W, mh = media.height || H;
+/** Base (scale = 1) box of a clip in project pixels. textSize = {w,h} for text clips. */
+export function baseBox(clip, media, W, H, textSize) {
+  if (clip.type === 'text') return { w: textSize ? textSize.w : W, h: textSize ? textSize.h : H };
+  const mw = (media && media.width) || W, mh = (media && media.height) || H;
   const base = Math.min(W / mw, H / mh);
-  return { w: mw * base * clip.transform.scale, h: mh * base * clip.transform.scale };
+  return { w: mw * base, h: mh * base };
+}
+/** Fitted (contain) size of media in frame, times the clip's static scale. */
+export function clipBox(clip, media, W, H) {
+  const b = baseBox(clip, media, W, H);
+  return { w: b.w * clip.transform.scale, h: b.h * clip.transform.scale };
+}
+/** Max value of an expression over the clip (sampled per frame). */
+export function exprRange(ast, duration, fps) {
+  if (isConst(ast)) return { min: ast, max: ast };
+  let min = Infinity, max = -Infinity;
+  const n = Math.max(1, Math.ceil(duration * fps));
+  for (let i = 0; i <= n; i++) { const v = evaluate(ast, Math.min(duration, i / fps)); if (v < min) min = v; if (v > max) max = v; }
+  return { min, max };
+}
+/**
+ * Color matrix the preview (Chromium) uses to decode a video: its tag, else BT.709 for HD / BT.601 for SD.
+ * The export re-encodes non-601 YUV to 601 values with `colormatrix`, so FFmpeg's default YUV->RGB
+ * conversion matches the preview on every FFmpeg version.
+ */
+export function colorMatrixFilters(media) {
+  if (!media || media.kind !== 'video') return [];
+  if (media.pixFmt && !/^yuv/.test(media.pixFmt)) return [];
+  if (media.pixFmt && /^yuva/.test(media.pixFmt)) return [];
+  const m = media.colorMatrix || ((media.height || 0) >= 720 ? 'bt709' : 'bt601');
+  const src = { bt709: 'bt709', bt2020nc: 'bt2020', bt2020c: 'bt2020', fcc: 'fcc', smpte240m: 'smpte240m' }[m];
+  return src ? ['format=yuv444p', `colormatrix=src=${src}:dst=bt601`] : [];
+}
+
+/** Track audibility (mute + solo). */
+export function audibleTracks(project) {
+  const anySolo = project.tracks.some((t) => t.solo);
+  return Object.fromEntries(project.tracks.map((t) => [t.id, !t.muted && (!anySolo || t.solo)]));
+}
+/** Equal-power stereo pan gains, identical to the Web Audio StereoPannerNode used in the preview. */
+export function panMatrix(pan) {
+  const p = Math.max(-1, Math.min(1, pan || 0));
+  if (p <= 0) { const x = p + 1; const gl = Math.cos((x * Math.PI) / 2), gr = Math.sin((x * Math.PI) / 2); return { ll: 1, lr: gl, rl: 0, rr: gr }; }
+  const gl = Math.cos((p * Math.PI) / 2), gr = Math.sin((p * Math.PI) / 2);
+  return { ll: gl, lr: 0, rl: gr, rr: 1 };
+}
+
+function wipeDistance(type) {
+  switch (type) {
+    case 'wipe-right': return 'X/W';
+    case 'wipe-left': return '(1-X/W)';
+    case 'wipe-down': return 'Y/H';
+    case 'wipe-up': return '(1-Y/H)';
+    default: return 'hypot(X-W/2,Y-H/2)/(hypot(W,H)/2)';
+  }
 }
 
 /**
  * @param project  the project
- * @param opts     { format, quality: 'high'|'medium'|'low', encoder, width, height, fps, rangeStart, rangeEnd, output }
- * @param textPngs map clipId -> png path (full-frame text renders)
- * @returns { args, graph, duration } — args contains the token '__GRAPH__' for -filter_complex_script.
+ * @param opts     { format, quality, encoder, width, height, fps, rangeStart, rangeEnd, output }
+ * @param assets   { text: {clipId: {path, w, h}}, mask: {clipId: path}, luts: {path: parsedLut} }
+ * @returns { args, files: [{name, content}], duration } — run FFmpeg with cwd = folder holding `files`.
  */
-export function buildExport(project, opts, textPngs = {}) {
+export function buildExport(project, opts, assets = {}) {
   const W = project.width, H = project.height, FPS = project.fps;
   const fmt = EXPORT_FORMATS.find((f) => f.id === opts.format) || EXPORT_FORMATS[0];
   const total = Math.max(0.1, projectDuration(project));
@@ -52,17 +105,16 @@ export function buildExport(project, opts, textPngs = {}) {
   const duration = re - rs;
   const mediaById = Object.fromEntries(project.media.map((m) => [m.id, m]));
   const trackById = Object.fromEntries(project.tracks.map((t) => [t.id, t]));
-  const args = [];
-  const graph = [];
+  const textA = assets.text || {}, maskA = assets.mask || {}, lutA = assets.luts || {};
+  const args = [], graph = [], files = [];
   let inputIdx = 0;
   const addInput = (a) => { args.push(...a); return inputIdx++; };
-  // Only clips that intersect the export range
   const inRange = (c) => c.start < re && c.start + c.duration > rs;
 
   // ---------- VIDEO ----------
-  const clipInput = {}; // clip.id -> input index (for reuse of audio)
+  const clipInput = {};
   if (fmt.video) {
-    graph.push(`color=c=${(project.background || '#000000').replace('#', '0x')}:s=${W}x${H}:r=${FPS}:d=${r(total + 0.5)},format=yuv420p[base0]`);
+    graph.push(`color=c=${(project.background || '#000000').replace('#', '0x')}:s=${W}x${H}:r=${FPS}:d=${r(total + 0.5)},format=rgba[base0]`);
     let cur = 'base0'; let n = 0;
     for (const track of visualTrackOrder(project)) {
       if (track.hidden) continue;
@@ -70,11 +122,15 @@ export function buildExport(project, opts, textPngs = {}) {
       for (const c of clips) {
         const m = mediaById[c.mediaId];
         const chain = [];
-        let idx, x = '0', y = '0';
+        const pre = []; // statements before the main chain (mask inputs)
+        let idx;
+        const anim = clipAnim(c, W, H);
+        const sr = exprRange(anim.scale, c.duration, FPS);
+        const smax = Math.max(0.01, sr.max);
         if (c.type === 'text') {
-          if (!textPngs[c.id]) continue;
-          idx = addInput(['-loop', '1', '-framerate', String(FPS), '-t', String(r(c.duration)), '-i', textPngs[c.id]]);
-          chain.push(`fps=${FPS}`, 'format=rgba');
+          const ta = textA[c.id]; if (!ta) continue;
+          idx = addInput(['-loop', '1', '-framerate', String(FPS), '-t', String(r(c.duration)), '-i', ta.path]);
+          chain.push(`fps=${FPS}`);
         } else {
           if (!m) continue;
           if (c.type === 'image') {
@@ -85,32 +141,90 @@ export function buildExport(project, opts, textPngs = {}) {
             clipInput[c.id] = idx;
             chain.push(`setpts=(PTS-STARTPTS)/${r(c.speed, 5)}`, `fps=${FPS}`, `trim=duration=${r(c.duration)}`);
           }
-          const box = clipBox(c, m, W, H);
-          const w = even(box.w), h = even(box.h);
-          chain.push(`scale=${w}:${h}:flags=bicubic`, 'setsar=1', 'format=rgba');
-          chain.push(...ffmpegColorFilters(c.color));
-          let ow = w, oh = h;
-          const rot = c.transform.rotation || 0;
-          if (Math.abs(rot % 360) > 0.01) {
-            const a = (rot * Math.PI) / 180;
-            ow = even(Math.abs(w * Math.cos(a)) + Math.abs(h * Math.sin(a)));
-            oh = even(Math.abs(w * Math.sin(a)) + Math.abs(h * Math.cos(a)));
-            chain.push(`rotate=${r(a, 6)}:ow=${ow}:oh=${oh}:c=none`);
-          }
-          x = String(r(W / 2 + c.transform.x - ow / 2, 2));
-          y = String(r(H / 2 + c.transform.y - oh / 2, 2));
         }
-        const op = c.transform.opacity ?? 1;
-        if (op < 0.999) chain.push(`colorchannelmixer=aa=${r(op)}`);
-        if (c.transitionIn?.type === 'fade' && c.transitionIn.duration > 0) chain.push(`fade=t=in:st=0:d=${r(c.transitionIn.duration)}:alpha=1`);
-        if (c.transitionOut?.type === 'fade' && c.transitionOut.duration > 0) chain.push(`fade=t=out:st=${r(c.duration - c.transitionOut.duration)}:d=${r(c.transitionOut.duration)}:alpha=1`);
+        // per-frame commands (opacity / blur animation)
+        const cmds = [];
+        const box = baseBox(c, m, W, H, textA[c.id]);
+        const PW = even(box.w * smax), PH = even(box.h * smax);
+        chain.push(`scale=${PW}:${PH}:flags=bicubic`, 'setsar=1');
+        if (c.type === 'video') chain.push(...colorMatrixFilters(m));
+        // chroma key + spill
+        if (c.key && c.key.enabled && c.type !== 'text') {
+          const hex = c.key.color.replace('#', '0x');
+          chain.push('format=yuva444p', `chromakey=color=${hex}:similarity=${r(c.key.similarity)}:blend=${r(c.key.blend)}`, 'format=rgba');
+          if (c.key.spill > 0) {
+            const green = isGreenish(c.key.color);
+            chain.push(`despill=type=${green ? 'green' : 'blue'}:mix=0.5:expand=0:red=0:green=${green ? r(-c.key.spill) : 0}:blue=${green ? 0 : r(-c.key.spill)}:brightness=0`);
+          }
+        } else chain.push('format=rgba');
+        // color grade baked into one 3D LUT
+        if (c.type !== 'text' && !isIdentityColor(c.color)) {
+          const name = `grade_${n}.cube`;
+          files.push({ name, content: cubeText(bakeLut(c.color, c.color.lut ? lutA[c.color.lut.path] : null)) });
+          chain.push(`lut3d=file=${name}:interp=trilinear`);
+        }
+        // shape mask (multiplies alpha)
+        let head = `[${idx}:v]`;
+        if (hasMask(c) && maskA[c.id] && c.type !== 'text') {
+          const mi = addInput(['-loop', '1', '-t', String(r(c.duration + 0.5)), '-i', maskA[c.id]]);
+          pre.push(`${head}${chain.join(',')},split[mk${n}a][mk${n}b]`);
+          pre.push(`[mk${n}b]alphaextract[mk${n}c]`);
+          pre.push(`[${mi}:v]scale=${PW}:${PH},format=rgba,alphaextract[mk${n}m]`);
+          pre.push(`[mk${n}c][mk${n}m]blend=all_mode=multiply:shortest=1[mk${n}d]`);
+          pre.push(`[mk${n}a][mk${n}d]alphamerge[mk${n}e]`);
+          head = `[mk${n}e]`; chain.length = 0;
+        }
+        // wipe / iris transitions (only evaluated inside their window)
+        for (const w of anim.wipes) {
+          const P = toFF(w.p, 'T');
+          chain.push(`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip((${P}*${1 + WIPE_EDGE}-${wipeDistance(w.type)})/${WIPE_EDGE},0,1)':enable='between(t,${r(w.from)},${r(w.to)})'`);
+        }
+        // blur
+        if (isConst(anim.blur)) { if (anim.blur > 0.01) chain.push(`gblur=sigma=${r(anim.blur)}`); }
+        else { chain.push(`gblur@b${n}=sigma=${r(Math.max(0, evaluate(anim.blur, 0)))}`); cmds.push({ target: `gblur@b${n}`, key: 'sigma', ast: anim.blur, lo: 0, hi: 200 }); }
+        // dynamic scale (keyframes / zoom / spin): resize inside a fixed PWxPH canvas
+        let OW = PW, OH = PH;
+        if (!isConst(anim.scale)) {
+          const sx = toFF(E.div(anim.scale, smax), 't');
+          chain.push(`scale=w='max(2,trunc(${PW}*${sx}/2)*2)':h='max(2,trunc(${PH}*${sx}/2)*2)':eval=frame:flags=bicubic`);
+          chain.push(`pad=w=${PW}:h=${PH}:x='(ow-iw)/2':y='(oh-ih)/2':color=0x00000000:eval=frame`);
+        }
+        // rotation
+        if (!isConst(anim.rotation)) {
+          OW = OH = even(Math.hypot(PW, PH) + 2);
+          chain.push(`rotate=a='(${toFF(anim.rotation, 't')})*PI/180':ow=${OW}:oh=${OH}:c=none`);
+        } else if (Math.abs(anim.rotation % 360) > 0.01) {
+          const a = (anim.rotation * Math.PI) / 180;
+          OW = even(Math.abs(PW * Math.cos(a)) + Math.abs(PH * Math.sin(a)));
+          OH = even(Math.abs(PW * Math.sin(a)) + Math.abs(PH * Math.cos(a)));
+          chain.push(`rotate=${r(a, 6)}:ow=${OW}:oh=${OH}:c=none`);
+        }
+        // opacity
+        if (isConst(anim.opacity)) { if (anim.opacity < 0.999) chain.push(`colorchannelmixer=aa=${r(Math.max(0, anim.opacity))}`); }
+        else { chain.push(`colorchannelmixer@o${n}=aa=${r(Math.max(0, Math.min(1, evaluate(anim.opacity, 0))))}`); cmds.push({ target: `colorchannelmixer@o${n}`, key: 'aa', ast: anim.opacity, lo: 0, hi: 1 }); }
+        if (cmds.length) {
+          const lines = [];
+          const steps = Math.ceil(c.duration * FPS);
+          const last = {};
+          for (let i = 0; i <= steps; i++) {
+            const t = i / FPS;
+            for (const cm of cmds) {
+              const v = r(Math.max(cm.lo, Math.min(cm.hi, evaluate(cm.ast, t))), 4);
+              if (last[cm.target] !== v) { lines.push(`${r(t, 4)} ${cm.target} ${cm.key} ${v};`); last[cm.target] = v; }
+            }
+          }
+          const name = `cmd_${n}.txt`;
+          files.push({ name, content: lines.join('\n') + '\n' });
+          chain.unshift(`sendcmd=f=${name}`);
+        }
         chain.push(`setpts=PTS-STARTPTS+${r(c.start)}/TB`);
         const label = `v${n}`;
-        graph.push(`[${idx}:v]${chain.join(',')}[${label}]`);
-        const sx = ffmpegSlideExpr(c, 'x', W, H), sy = ffmpegSlideExpr(c, 'y', W, H);
-        const xe = sx ? `${x}+${sx}` : x, ye = sy ? `${y}+${sy}` : y;
+        graph.push(...pre);
+        graph.push(`${head}${chain.join(',')}[${label}]`);
+        const tl = `(t-${r(c.start)})`;
+        const xe = toFF(E.add(W / 2 - OW / 2, anim.x), tl), ye = toFF(E.add(H / 2 - OH / 2, anim.y), tl);
         const next = `base${n + 1}`;
-        graph.push(`[${cur}][${label}]overlay=x='${xe}':y='${ye}':eof_action=pass:eval=frame:enable='between(t,${r(c.start)},${r(c.start + c.duration)})'[${next}]`);
+        graph.push(`[${cur}][${label}]overlay=x='${xe}':y='${ye}':eof_action=pass:eval=frame:format=rgb:enable='between(t,${r(c.start)},${r(c.start + c.duration)})'[${next}]`);
         cur = next; n++;
       }
     }
@@ -122,7 +236,8 @@ export function buildExport(project, opts, textPngs = {}) {
       graph.push('[g1]palettegen=stats_mode=diff[pal]');
       graph.push('[g2][pal]paletteuse=dither=bayer:bayer_scale=4[vout]');
     } else {
-      if (ow !== W || oh !== H) post.push(`scale=${even(ow)}:${even(oh)}:flags=lanczos`);
+      // RGB -> BT.709 limited-range YUV, tagged so players decode it the same way
+      post.push(`scale=${ow !== W || oh !== H ? `${even(ow)}:${even(oh)}:` : ''}flags=lanczos:out_color_matrix=bt709:out_range=tv`);
       post.push('format=yuv420p');
       graph.push(`[${cur}]${post.join(',')}[vout]`);
     }
@@ -131,6 +246,7 @@ export function buildExport(project, opts, textPngs = {}) {
   // ---------- AUDIO ----------
   const wantAudio = !fmt.noAudio;
   if (wantAudio) {
+    const audible = audibleTracks(project);
     const alabels = [];
     graph.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${r(total + 0.5)}[asil]`);
     alabels.push('[asil]');
@@ -138,27 +254,37 @@ export function buildExport(project, opts, textPngs = {}) {
     for (const c of project.clips) {
       if (!inRange(c)) continue;
       const tr = trackById[c.trackId];
-      if (!tr || tr.muted) continue;
-      if (c.volume <= 0) continue;
+      if (!tr || !audible[tr.id]) continue;
       const m = mediaById[c.mediaId];
       if (!m || !m.hasAudio) continue;
       if (c.type !== 'audio' && c.type !== 'video') continue;
       if (c.type === 'video' && tr.hidden) continue;
+      const vol = kfAst(c, 'volume');
+      if (isConst(vol) && vol <= 0) continue;
       let idx = clipInput[c.id];
       if (idx === undefined) idx = addInput(['-ss', String(r(c.in)), '-t', String(r(c.duration * c.speed + 0.1)), '-i', m.path]);
       const chain = ['aresample=48000', 'aformat=sample_fmts=fltp:channel_layouts=stereo', 'asetpts=PTS-STARTPTS', ...atempoChain(c.speed), `atrim=duration=${r(c.duration)}`];
-      if (Math.abs(c.volume - 1) > 1e-3) chain.push(`volume=${r(c.volume)}`);
+      if (!isConst(vol)) chain.push(`volume='max(0,${toFF(vol, 't')})':eval=frame`);
+      else if (Math.abs(vol - 1) > 1e-3) chain.push(`volume=${r(vol)}`);
       if (c.fadeIn > 0) chain.push(`afade=t=in:st=0:d=${r(c.fadeIn)}`);
       if (c.fadeOut > 0) chain.push(`afade=t=out:st=${r(Math.max(0, c.duration - c.fadeOut))}:d=${r(c.fadeOut)}`);
+      const tv = tr.volume ?? 1;
+      if (Math.abs(tv - 1) > 1e-3) chain.push(`volume=${r(tv)}`);
+      if (Math.abs(tr.pan || 0) > 1e-3) {
+        const pm = panMatrix(tr.pan);
+        chain.push(`pan=stereo|c0=${r(pm.ll, 5)}*c0+${r(pm.lr, 5)}*c1|c1=${r(pm.rl, 5)}*c0+${r(pm.rr, 5)}*c1`);
+      }
       const ms = Math.round(c.start * 1000);
       if (ms > 0) chain.push(`adelay=${ms}|${ms}`);
       graph.push(`[${idx}:a]${chain.join(',')}[a${an}]`);
       alabels.push(`[a${an}]`); an++;
     }
-    graph.push(`${alabels.join('')}amix=inputs=${alabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=start=${r(rs)}:end=${r(re)},asetpts=PTS-STARTPTS[aout]`);
+    const mv = project.masterVolume ?? 1;
+    graph.push(`${alabels.join('')}amix=inputs=${alabels.length}:duration=first:dropout_transition=0:normalize=0${Math.abs(mv - 1) > 1e-3 ? `,volume=${r(mv)}` : ''},atrim=start=${r(rs)}:end=${r(re)},asetpts=PTS-STARTPTS[aout]`);
   }
 
-  args.push('-filter_complex_script', '__GRAPH__');
+  files.push({ name: 'graph.txt', content: graph.join(';\n') });
+  args.push('-filter_complex_script', 'graph.txt');
   if (fmt.video) args.push('-map', '[vout]');
   if (wantAudio) args.push('-map', '[aout]');
   const q = opts.quality || 'high';
@@ -173,16 +299,17 @@ export function buildExport(project, opts, textPngs = {}) {
       else if (hevc) args.push('-c:v', 'libx265', '-preset', 'medium', '-crf', pick(20, 26, 31));
       else args.push('-c:v', 'libx264', '-preset', 'medium', '-crf', pick(18, 23, 28));
       if (hevc) args.push('-tag:v', 'hvc1');
-      args.push('-pix_fmt', 'yuv420p', '-r', String(opts.fps || FPS), '-c:a', 'aac', '-b:a', pick('256k', '192k', '128k'), '-movflags', '+faststart');
+      args.push('-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-r', String(opts.fps || FPS), '-c:a', 'aac', '-b:a', pick('256k', '192k', '128k'), '-movflags', '+faststart');
       break;
     }
     case 'webm':
-      args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', pick(28, 34, 40), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '4', '-r', String(opts.fps || FPS), '-c:a', 'libopus', '-b:a', '160k');
+      args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', pick(28, 34, 40), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '4', '-r', String(opts.fps || FPS), '-c:a', 'libopus', '-b:a', '160k');
       break;
     case 'gif': args.push('-loop', '0'); break;
     case 'mp3': args.push('-c:a', 'libmp3lame', '-b:a', pick('320k', '192k', '128k')); break;
     case 'wav': args.push('-c:a', 'pcm_s16le'); break;
+    case 'wav16k': args.push('-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le'); break;
   }
   args.push('-t', String(r(duration)), opts.output);
-  return { args, graph: graph.join(';\n'), duration };
+  return { args, files, duration };
 }

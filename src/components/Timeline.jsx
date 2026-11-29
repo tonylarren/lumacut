@@ -2,6 +2,8 @@ import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { useStore, mediaUrl } from '../lib/store.js';
 import { IconButton, Icon } from './ui.jsx';
 import { projectDuration, maxClipDuration, clipEnd, fmtShort } from '../lib/model.js';
+import { keyframeTimes } from '../lib/animation.js';
+import { isIdentityColor } from '../lib/color.js';
 
 const HEADER_W = 168;
 const RULER_H = 28;
@@ -67,7 +69,7 @@ export default function Timeline() {
     if (!selection.includes(clip.id)) { sel = [clip.id]; st.select(sel); }
     if (track?.locked) return;
     const startX = e.clientX, startY = e.clientY;
-    const orig = Object.fromEntries(project.clips.filter((c) => sel.includes(c.id)).map((c) => [c.id, { start: c.start, duration: c.duration, in: c.in, trackId: c.trackId }]));
+    const orig = Object.fromEntries(project.clips.filter((c) => sel.includes(c.id)).map((c) => [c.id, { start: c.start, duration: c.duration, in: c.in, trackId: c.trackId, keyframes: c.keyframes ? JSON.parse(JSON.stringify(c.keyframes)) : null }]));
     const o = orig[clip.id];
     const m = mediaById[clip.mediaId];
     let began = false;
@@ -102,7 +104,7 @@ export default function Timeline() {
         let ns = Math.min(o.start + o.duration - 0.05, Math.max(Math.max(0, minStart), o.start + dt));
         const s = snap(ns); if (s.line !== null && s.t < o.start + o.duration - 0.05 && s.t >= minStart) { ns = s.t; line = s.line; }
         const d = ns - o.start;
-        st.live((p) => { const c = p.clips.find((x) => x.id === clip.id); c.start = ns; c.duration = o.duration - d; c.in = Math.max(0, o.in + d * c.speed); });
+        st.live((p) => { const c = p.clips.find((x) => x.id === clip.id); c.start = ns; c.duration = o.duration - d; c.in = Math.max(0, o.in + d * c.speed); if (o.keyframes) { c.keyframes = {}; for (const [k, list] of Object.entries(o.keyframes)) c.keyframes[k] = list.map((kf) => ({ ...kf, t: kf.t - d })); } });
       } else if (mode === 'trim-r') {
         const maxD = maxClipDuration({ ...clip, in: o.in }, m);
         let ne = Math.max(o.start + 0.05, Math.min(o.start + maxD, o.start + o.duration + dt));
@@ -200,7 +202,7 @@ export default function Timeline() {
               <div className={'lane ' + (track.locked ? 'locked' : '')} data-track-id={track.id} style={{ width: totalW }}
                 onDragOver={(e) => onLaneDragOver(e, track)} onDragLeave={() => setDropHint(null)} onDrop={(e) => onLaneDrop(e, track)}>
                 {project.clips.filter((c) => c.trackId === track.id).map((c) => (
-                  <Clip key={c.id} clip={c} media={mediaById[c.mediaId]} zoom={zoom} selected={selection.includes(c.id)} onPointerDown={onClipPointerDown} />
+                  <Clip key={c.id} clip={c} media={mediaById[c.mediaId]} zoom={zoom} selected={selection.includes(c.id)} onPointerDown={onClipPointerDown} onKeyframe={(t) => { st.setPlaying(false); st.setPlayhead(c.start + t); st.select([c.id]); }} />
                 ))}
                 {dropHint && dropHint.trackId === track.id && <div className="drop-hint" style={{ left: dropHint.t * zoom }} />}
               </div>
@@ -229,7 +231,7 @@ function fmtRuler(t, step) {
   return `${m}:${String(Math.round(s)).padStart(2, '0')}`;
 }
 
-const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDown }) {
+const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDown, onKeyframe }) {
   const left = clip.start * zoom, width = Math.max(4, clip.duration * zoom);
   const style = { left, width };
   let bg = null;
@@ -242,11 +244,11 @@ const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDo
     const full = (media.duration / clip.speed) * zoom;
     wave = { backgroundImage: `url("${mediaUrl(media.wave)}")`, backgroundSize: `${full}px 100%`, backgroundPosition: `${-(clip.in / clip.speed) * zoom}px 0` };
   }
-  const hasFx = clip.color && JSON.stringify(clip.color) !== JSON.stringify({ brightness: 1, contrast: 1, saturation: 1, hue: 0, temperature: 0, tint: 0, gainR: 1, gainG: 1, gainB: 1, blur: 0 });
+  const hasFx = (clip.color && (!isIdentityColor(clip.color) || clip.color.blur > 0)) || (clip.mask && clip.mask.type && clip.mask.type !== 'none');
   return (
     <div className={`clip ${clip.type} ${selected ? 'selected' : ''}`} style={style} onPointerDown={(e) => onPointerDown(e, clip, 'move')} title={`${clip.name}\n${fmtShort(clip.start)} → ${fmtShort(clip.start + clip.duration)}${clip.speed !== 1 ? `\nSpeed ${clip.speed}×` : ''}`}>
       <div className="clip-label">
-        {clip.type === 'text' && <Icon name="text" size={12} />}
+        {clip.type === 'text' && <Icon name={clip.caption ? 'captions' : 'text'} size={12} />}
         <span>{clip.type === 'text' ? clip.text.content.split('\n')[0] : clip.name}</span>
         {clip.speed !== 1 && <em>{clip.speed}×</em>}
         {hasFx && <em title="Color graded">fx</em>}
@@ -257,6 +259,10 @@ const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDo
       {clip.transitionOut && <div className="tr-mark out" style={{ width: clip.transitionOut.duration * zoom }} />}
       {clip.fadeIn > 0 && <div className="fade-mark in" style={{ width: clip.fadeIn * zoom }} />}
       {clip.fadeOut > 0 && <div className="fade-mark out" style={{ width: clip.fadeOut * zoom }} />}
+      {clip.keyframes && keyframeTimes(clip).filter((t) => t >= 0 && t <= clip.duration).map((t) => (
+        <div key={t} className="kf-dot" style={{ left: t * zoom }} title={`Keyframe at ${fmtShort(t)}`} onPointerDown={(e) => { e.stopPropagation(); onKeyframe(t); }} />
+      ))}
+      {clip.key?.enabled && <em className="badge-key" title="Chroma key">key</em>}
       <div className="trim l" onPointerDown={(e) => onPointerDown(e, clip, 'trim-l')} />
       <div className="trim r" onPointerDown={(e) => onPointerDown(e, clip, 'trim-r')} />
     </div>

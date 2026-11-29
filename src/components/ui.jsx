@@ -12,6 +12,7 @@ const P = {
   camera: 'M4 7h3l2-3h6l2 3h3v12H4zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', copy: 'M8 8h12v12H8zM4 16V4h12', film: 'M4 4h16v16H4zM8 4v16M16 4v16M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4',
   text: 'M5 5h14M12 5v14', music: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-3-3 3 3 0 0 1 3 3zm11-2a3 3 0 1 1-3-3 3 3 0 0 1 3 3z', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01',
   wand: 'M15 4V2m0 14v-2M8 9h2m10 0h2M17.8 11.8 19 13M15 9h.01M17.8 6.2 19 5M3 21l9-9M12.2 6.2 11 5', transition: 'M4 4h7v16H4zM13 4l7 8-7 8', close: 'M6 6l12 12M18 6 6 18', fit: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  captions: 'M3 5h18v14H3zM7 13h3M12 13h5M7 16h7M16 16h1', mixer: 'M6 4v16M12 4v16M18 4v16M4 14h4M10 8h4M16 12h4', scope: 'M3 3v18h18M7 15l4-6 3 4 5-8', pick: 'M14.5 3.5l6 6-9 9H5.5v-6zM12 6l6 6',
   zoomin: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-4.3-4.3M11 8v6M8 11h6', zoomout: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-4.3-4.3M8 11h6', reset: 'M4 4v6h6M20 20v-6h-6M5.6 15A8 8 0 0 0 19 17M18.4 9A8 8 0 0 0 5 7', dup: 'M8 8h12v12H8zM4 16V4h12M14 11v6M11 14h6',
 };
 export function Icon({ name, size = 16, fill = false, className = '' }) {
@@ -32,12 +33,13 @@ export function IconButton({ icon, title, onClick, active, disabled, size, label
 }
 
 /** Slider with numeric field. Double-click label to reset. onLive while dragging, onCommit at end. */
-export function Slider({ label, value, min, max, step = 0.01, def, onLive, onBegin, onCommit, unit = '', digits = 2 }) {
+export function Slider({ label, value, min, max, step = 0.01, def, onLive, onBegin, onCommit, unit = '', digits = 2, kf }) {
   const [editing, setEditing] = useState(null);
   return (
-    <div className="slider-row">
+    <div className={'slider-row' + (kf ? ' with-kf' : '')}>
+      {kf && <button className={`kf-btn ${kf.on ? 'on' : kf.animated ? 'anim' : ''}`} title={kf.on ? 'Remove keyframe' : 'Add keyframe at playhead'} onClick={kf.toggle} disabled={kf.disabled}>◆</button>}
       <label title="Double-click to reset" onDoubleClick={() => def !== undefined && (onBegin && onBegin(), onLive(def), onCommit && onCommit())}>{label}</label>
-      <input type="range" min={min} max={max} step={step} value={value}
+      <input type="range" min={min} max={max} step={step} value={Math.max(min, Math.min(max, value))}
         onPointerDown={() => onBegin && onBegin()}
         onChange={(e) => onLive(parseFloat(e.target.value))}
         onPointerUp={() => onCommit && onCommit()}

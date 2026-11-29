@@ -6,17 +6,17 @@ function hexToRgba(hex, a) {
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
 }
 
-/** Draw a text clip. state = { alpha, dx, dy } from transitions; pass null for export (no alpha/offset). */
-export function drawTextClip(ctx, clip, W, H, state) {
-  const t = clip.text; const tr = clip.transform;
+const fontOf = (t) => `${t.italic ? 'italic ' : ''}${t.weight} ${t.size}px ${t.font}`;
+
+/** Draw text block centered at (cx, cy). */
+function drawTextAt(ctx, t, cx, cy, scale, rotationDeg, alpha) {
   const lines = String(t.content || '').split('\n');
-  const font = `${t.italic ? 'italic ' : ''}${t.weight} ${t.size}px ${t.font}`;
   ctx.save();
-  ctx.translate(W / 2 + tr.x + (state ? state.dx : 0), H / 2 + tr.y + (state ? state.dy : 0));
-  ctx.rotate((tr.rotation * Math.PI) / 180);
-  ctx.scale(tr.scale, tr.scale);
-  if (state) ctx.globalAlpha = Math.max(0, Math.min(1, tr.opacity * state.alpha));
-  ctx.font = font;
+  ctx.translate(cx, cy);
+  ctx.rotate((rotationDeg * Math.PI) / 180);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.font = fontOf(t);
   ctx.textAlign = t.align;
   ctx.textBaseline = 'middle';
   const lh = t.size * t.lineHeight;
@@ -45,6 +45,38 @@ export function drawTextClip(ctx, clip, W, H, state) {
     ctx.shadowColor = 'transparent';
   });
   ctx.restore();
+}
+
+/** Size of the text block (unscaled) and a safe margin for outline/shadow/background. */
+export function measureText(ctx, t) {
+  ctx.save(); ctx.font = fontOf(t);
+  const lines = String(t.content || '').split('\n');
+  const maxW = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
+  ctx.restore();
+  const totalH = t.size * t.lineHeight * lines.length;
+  const margin = t.size * 0.4 + (t.strokeWidth || 0) + 4;
+  return { w: maxW, h: totalH, margin };
+}
+
+/** Draw a text clip in the frame. tf = animated transform {x,y,scale,rotation,opacity} (defaults to clip.transform). */
+export function drawTextClip(ctx, clip, W, H, tf) {
+  const tr = tf || clip.transform;
+  drawTextAt(ctx, clip.text, W / 2 + tr.x, H / 2 + tr.y, tr.scale, tr.rotation, tf ? tr.opacity : 1);
+}
+
+/**
+ * Rasterise a text clip into a tight canvas centered on the text anchor, at `res` pixels per unit
+ * (use res > 1 when the clip is scaled up so the export stays sharp).
+ * Returns { canvas, w, h } where w/h are the UNSCALED block size the canvas represents.
+ */
+export function renderTextImage(clip, res, makeCanvas) {
+  const probe = makeCanvas(2, 2).getContext('2d');
+  const m = measureText(probe, clip.text);
+  const w = m.w + m.margin * 2, h = m.h + m.margin * 2;
+  const cw = Math.max(2, Math.ceil((w * res) / 2) * 2), ch = Math.max(2, Math.ceil((h * res) / 2) * 2);
+  const canvas = makeCanvas(cw, ch);
+  drawTextAt(canvas.getContext('2d'), clip.text, cw / 2, ch / 2, res, 0, 1);
+  return { canvas, w: cw / res, h: ch / res };
 }
 
 export const TEXT_PRESETS = [

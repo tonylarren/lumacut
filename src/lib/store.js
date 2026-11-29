@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { newProject, createClip, uid, clipEnd, maxClipDuration, projectDuration, defaultColor, defaultText, defaultTransform } from './model.js';
+import { kfAst, kfAt, setKeyframe, removeKeyframe, shiftKeyframes, KF_PROPS } from './animation.js';
+import { evaluate } from './expr.js';
 
 const api = () => window.lumacut;
 const clone = (o) => structuredClone(o);
@@ -7,6 +9,15 @@ const HISTORY_LIMIT = 150;
 
 function overlaps(project, clip, trackId, start, duration, ignoreIds = []) {
   return project.clips.some((c) => c.trackId === trackId && c.id !== clip.id && !ignoreIds.includes(c.id) && c.start < start + duration - 1e-6 && c.start + c.duration > start + 1e-6);
+}
+/** Presets are authored for 1080p; scale sizes/offsets to the project (by its short side). */
+function scaleStyle(style, p) {
+  const k = Math.min(p.width, p.height) / 1080;
+  const text = { ...(style?.text || {}) }, transform = { ...(style?.transform || {}) };
+  for (const key of ['size', 'strokeWidth']) if (text[key] !== undefined) text[key] = Math.round(text[key] * k * 10) / 10;
+  if (text.size === undefined) text.size = Math.round(96 * k);
+  for (const key of ['x', 'y']) if (transform[key] !== undefined) transform[key] = Math.round(transform[key] * k);
+  return { text, transform };
 }
 const trackTypeFor = (clip) => (clip.type === 'audio' ? 'audio' : 'video');
 
@@ -22,7 +33,7 @@ function resolvePlacement(project, clip, ignoreIds = []) {
 }
 function makeTrack(project, type) {
   const n = project.tracks.filter((t) => t.type === type).length + 1;
-  return { id: uid('trk'), type, name: (type === 'video' ? 'V' : 'A') + n, muted: false, hidden: false, locked: false };
+  return { id: uid('trk'), type, name: (type === 'video' ? 'V' : 'A') + n, muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 };
 }
 
 export const useStore = create((set, get) => ({
@@ -43,6 +54,8 @@ export const useStore = create((set, get) => ({
   toast: null,
   clipboard: null,
   dragBase: null,
+  pickMode: null, // { clipId } while the chroma-key eyedropper is active
+  showScopes: false,
 
   // ---------- history ----------
   commit(fn) {
@@ -154,8 +167,9 @@ export const useStore = create((set, get) => ({
     get().commit((p) => {
       const tracks = p.tracks.filter((t) => t.type === 'video');
       const clip = createClip(null, tracks[0].id, playhead, p);
-      clip.text = { ...defaultText(), ...(preset?.text || {}) };
-      clip.transform = { ...defaultTransform(), ...(preset?.transform || {}) };
+      const sc = scaleStyle(preset, p);
+      clip.text = { ...defaultText(), ...sc.text };
+      clip.transform = { ...defaultTransform(), ...sc.transform };
       clip.name = 'Text: ' + clip.text.content.split('\n')[0].slice(0, 24);
       resolvePlacement(p, clip);
       p.clips.push(clip); newId = clip.id;
@@ -198,7 +212,9 @@ export const useStore = create((set, get) => ({
         right.id = uid('clip');
         right.start = time; right.duration = c.duration - local; right.in = c.in + local * c.speed;
         right.transitionIn = null; right.fadeIn = 0;
+        shiftKeyframes(right, local, right.duration);
         c.duration = local; c.transitionOut = null; c.fadeOut = 0;
+        shiftKeyframes(c, 0, local);
         p.clips.push(right); newIds.push(right.id);
       }
     });
@@ -233,6 +249,69 @@ export const useStore = create((set, get) => ({
     get().live((p) => { for (const id of ids) { const c = p.clips.find((x) => x.id === id); if (c) resolvePlacement(p, c, ids.filter((x) => x !== id && false)); } });
   },
   resetColor() { get().applyToSelection((c) => { c.color = defaultColor(); }); },
+
+  // ---------- keyframes ----------
+  /** local time of the playhead inside a clip, or null if outside */
+  localTime(clip) { const lt = get().playhead - clip.start; return lt >= -1e-6 && lt <= clip.duration + 1e-6 ? Math.max(0, Math.min(clip.duration, lt)) : null; },
+  /** Set an animatable property: writes a keyframe if the property is animated, else the static value. */
+  setAnimProp(clipId, prop, value, live = false) {
+    const fn = (c) => {
+      const animated = c.keyframes && c.keyframes[prop] && c.keyframes[prop].length;
+      const lt = get().localTime(c);
+      if (animated && lt !== null) setKeyframe(c, prop, lt, value);
+      else if (prop === 'volume') c.volume = value; else c.transform[prop] = value;
+    };
+    if (live) get().updateClipLive(clipId, fn); else get().updateClip(clipId, fn);
+  },
+  toggleKeyframe(clipId, prop) {
+    const clip = get().project.clips.find((c) => c.id === clipId); if (!clip) return;
+    const lt = get().localTime(clip);
+    if (lt === null) { get().notify('Move the playhead inside the clip to add a keyframe'); return; }
+    get().updateClip(clipId, (c) => {
+      if (kfAt(c, prop, lt)) removeKeyframe(c, prop, lt);
+      else setKeyframe(c, prop, lt, evaluate(kfAst(c, prop), lt));
+    });
+  },
+  setKeyframeEase(clipId, t, ease) { get().updateClip(clipId, (c) => { for (const list of Object.values(c.keyframes || {})) for (const k of list) if (Math.abs(k.t - t) < 1 / 120) k.ease = ease; }); },
+  deleteKeyframesAt(clipId, t) { get().updateClip(clipId, (c) => { for (const prop of Object.keys(c.keyframes || {})) removeKeyframe(c, prop, t); }); },
+  clearKeyframes(clipId, prop) {
+    get().updateClip(clipId, (c) => {
+      if (!c.keyframes || !c.keyframes[prop]) return false;
+      const lt = get().localTime(c) ?? 0; const v = evaluate(kfAst(c, prop), lt);
+      delete c.keyframes[prop];
+      if (prop === 'volume') c.volume = v; else c.transform[prop] = v;
+    });
+  },
+
+  // ---------- captions ----------
+  addCaptions(segments, style, offset = 0) {
+    if (!segments.length) return;
+    get().commit((p) => {
+      let track = p.tracks.find((t) => t.type === 'video' && t.name === 'Captions');
+      if (!track) { track = makeTrack(p, 'video'); track.name = 'Captions'; p.tracks.unshift(track); }
+      p.clips = p.clips.filter((c) => !(c.caption && c.trackId === track.id && segments.some((s) => s.start + offset < c.start + c.duration && s.end + offset > c.start)));
+      for (const sg of segments) {
+        const clip = createClip(null, track.id, sg.start + offset, p);
+        clip.duration = Math.max(0.2, sg.end - sg.start);
+        clip.caption = true;
+        const sc = scaleStyle(style, p);
+        clip.text = { ...defaultText(), ...sc.text, content: sg.text };
+        clip.transform = { ...defaultTransform(), ...sc.transform };
+        clip.name = 'Caption: ' + sg.text.slice(0, 30);
+        p.clips.push(clip);
+      }
+    });
+  },
+  styleCaptions(style) {
+    get().commit((p) => { const sc = scaleStyle(style, p); for (const c of p.clips) if (c.caption) { c.text = { ...c.text, ...sc.text, content: c.text.content }; c.transform = { ...c.transform, ...sc.transform }; } });
+  },
+
+  // ---------- mixer ----------
+  setTrackProp(id, key, value, live = false) {
+    const fn = (p) => { const t = p.tracks.find((x) => x.id === id); if (t) t[key] = value; };
+    if (live) get().live(fn); else get().commit(fn);
+  },
+  setMasterVolume(v, live = false) { const fn = (p) => { p.masterVolume = v; }; if (live) get().live(fn); else get().commit(fn); },
 
   // ---------- tracks ----------
   addTrack(type) { get().commit((p) => { const t = makeTrack(p, type); if (type === 'video') p.tracks.unshift(t); else p.tracks.push(t); }); },

@@ -3,8 +3,12 @@ import { useStore } from '../lib/store.js';
 import { PreviewEngine } from '../lib/engine.js';
 import { fmtTime, projectDuration } from '../lib/model.js';
 import { Icon, IconButton } from './ui.jsx';
+import { Scopes } from './ColorTools.jsx';
+import { kfAst } from '../lib/animation.js';
+import { evaluate } from '../lib/expr.js';
 
 export let engineRef = { current: null };
+window.__lumacutEngine = engineRef; // used by automated UI tests
 
 export default function Viewer() {
   const canvasRef = useRef(null);
@@ -84,13 +88,24 @@ export default function Viewer() {
     const st = useStore.getState();
     if (st.playing) return;
     const pt = toProject(ev);
+    if (st.pickMode) { // chroma-key eyedropper: sample the frame with that clip's key turned off
+      const e = engineRef.current; const cid = st.pickMode.clipId;
+      const proj = { ...st.project, clips: st.project.clips.map((c) => (c.id === cid && c.key ? { ...c, key: { ...c.key, enabled: false } } : c)) };
+      e.draw(proj, st.playhead, [], false);
+      const color = e.pick(pt.x, pt.y);
+      useStore.setState({ pickMode: null });
+      st.updateClip(cid, (c) => { c.key = { enabled: true, color: '#00b140', similarity: 0.12, blend: 0.08, spill: 0.6, ...(c.key || {}), color, enabled: true }; });
+      redraw();
+      return;
+    }
     const id = engineRef.current?.hitTest(pt.x, pt.y);
     if (!id) { st.select([]); return; }
     st.select([id]);
     const clip = st.project.clips.find((c) => c.id === id);
     const track = st.project.tracks.find((t) => t.id === clip.trackId);
     if (track?.locked) return;
-    drag.current = { id, sx: ev.clientX, sy: ev.clientY, ox: clip.transform.x, oy: clip.transform.y, k: pt.k, moved: false };
+    const lt = Math.max(0, Math.min(clip.duration, st.playhead - clip.start));
+    drag.current = { id, sx: ev.clientX, sy: ev.clientY, ox: evaluate(kfAst(clip, 'x'), lt), oy: evaluate(kfAst(clip, 'y'), lt), k: pt.k, moved: false };
     ev.currentTarget.setPointerCapture(ev.pointerId);
   };
   const onPointerMove = (ev) => {
@@ -100,7 +115,8 @@ export default function Viewer() {
     if (!d.moved) { useStore.getState().beginLive(); d.moved = true; }
     let nx = d.ox + dx, ny = d.oy + dy;
     if (!ev.shiftKey) { if (Math.abs(nx) < 12 * d.k) nx = 0; if (Math.abs(ny) < 12 * d.k) ny = 0; } // snap to center
-    useStore.getState().updateClipLive(d.id, (c) => { c.transform.x = Math.round(nx); c.transform.y = Math.round(ny); });
+    const st = useStore.getState();
+    st.setAnimProp(d.id, 'x', Math.round(nx), true); st.setAnimProp(d.id, 'y', Math.round(ny), true);
   };
   const onPointerUp = () => { if (drag.current?.moved) useStore.getState().endLive(); drag.current = null; };
   const wheelTimer = useRef(null);
@@ -111,7 +127,8 @@ export default function Viewer() {
     if (!clip || clip.type === 'audio') return;
     if (!wheelTimer.current) st.beginLive();
     clearTimeout(wheelTimer.current);
-    st.updateClipLive(id, (c) => { c.transform.scale = Math.max(0.05, Math.min(10, c.transform.scale * (ev.deltaY < 0 ? 1.05 : 1 / 1.05))); });
+    const cur = evaluate(kfAst(clip, 'scale'), Math.max(0, Math.min(clip.duration, st.playhead - clip.start)));
+    st.setAnimProp(id, 'scale', Math.max(0.05, Math.min(10, cur * (ev.deltaY < 0 ? 1.05 : 1 / 1.05))), true);
     wheelTimer.current = setTimeout(() => { useStore.getState().endLive(); wheelTimer.current = null; }, 400);
   };
 
@@ -126,10 +143,17 @@ export default function Viewer() {
     redraw();
   };
 
+  const pickMode = useStore((s) => s.pickMode);
+  const showScopes = useStore((s) => s.showScopes);
+  const getCanvas = useCallback(() => canvasRef.current, []);
   return (
     <section className="viewer">
-      <div className="viewer-stage" ref={wrapRef}>
-        <canvas ref={canvasRef} style={{ width: size.w, height: size.h }} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onWheel={onWheel} />
+      <div className="viewer-row">
+        <div className="viewer-stage" ref={wrapRef}>
+          <canvas ref={canvasRef} className={pickMode ? 'picking' : ''} style={{ width: size.w, height: size.h }} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onWheel={onWheel} />
+          {pickMode && <div className="pick-hint">Click the key color · <button className="chip" onClick={() => useStore.setState({ pickMode: null })}>Cancel</button></div>}
+        </div>
+        {showScopes && <Scopes sourceCanvas={getCanvas} />}
       </div>
       <Transport onSnapshot={snapshot} />
     </section>
@@ -137,6 +161,7 @@ export default function Viewer() {
 }
 
 function Transport({ onSnapshot }) {
+  useStore((s) => s.showScopes);
   const playhead = useStore((s) => s.playhead);
   const playing = useStore((s) => s.playing);
   const project = useStore((s) => s.project);
@@ -153,7 +178,7 @@ function Transport({ onSnapshot }) {
         <IconButton icon="stepf" title="Next frame (→)" onClick={() => st.setPlayhead(playhead + frame)} />
         <IconButton icon="next" title="Go to end (End)" onClick={() => { st.setPlaying(false); st.setPlayhead(dur); }} />
       </div>
-      <div className="tc dim">{fmtTime(dur, project.fps)}<IconButton icon="camera" title="Save current frame as PNG" onClick={onSnapshot} /></div>
+      <div className="tc dim">{fmtTime(dur, project.fps)}<IconButton icon="scope" title="Video scopes (waveform, parade, vectorscope, histogram)" active={useStore.getState().showScopes} onClick={() => useStore.setState({ showScopes: !useStore.getState().showScopes })} /><IconButton icon="camera" title="Save current frame as PNG" onClick={onSnapshot} /></div>
     </div>
   );
 }

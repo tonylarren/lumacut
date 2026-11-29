@@ -1,8 +1,13 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useStore } from '../lib/store.js';
 import { Slider, Section, Field, IconButton, Icon } from './ui.jsx';
+import { ColorWheel, CurveEditor } from './ColorTools.jsx';
 import { defaultColor, defaultTransform, fmtShort, maxClipDuration } from '../lib/model.js';
-import { TRANSITIONS } from '../lib/animation.js';
+import { TRANSITIONS, EASINGS, KF_PROPS, kfAst, kfAt, keyframeTimes } from '../lib/animation.js';
+import { evaluate } from '../lib/expr.js';
+import { defaultCurves, defaultKey, isIdentityColor } from '../lib/color.js';
+import { defaultMask } from '../lib/mask.js';
+import { loadLut, lutError } from '../lib/luts.js';
 
 const FONTS = ['Segoe UI, Arial, sans-serif', 'Arial, sans-serif', 'Impact, sans-serif', 'Georgia, serif', 'Times New Roman, serif', 'Courier New, monospace', 'Trebuchet MS, sans-serif', 'Verdana, sans-serif', 'Comic Sans MS, cursive', 'Consolas, monospace'];
 
@@ -10,22 +15,44 @@ export default function Inspector() {
   const selection = useStore((s) => s.selection);
   const clip = useStore((s) => s.project.clips.find((c) => c.id === s.selection[0]));
   const media = useStore((s) => clip && s.project.media.find((m) => m.id === clip.mediaId));
+  const playhead = useStore((s) => s.playhead);
   if (!clip) return <aside className="panel right"><div className="panel-title">Inspector</div><ProjectInfo /></aside>;
   const st = useStore.getState();
   const id = clip.id;
-  // Slider helpers: live updates while dragging, single undo step on release
-  const bind = (path, def) => {
-    const get = () => path.reduce((o, k) => o[k], clip);
+  const lt = playhead - clip.start >= -1e-6 && playhead - clip.start <= clip.duration + 1e-6 ? Math.max(0, Math.min(clip.duration, playhead - clip.start)) : null;
+  const begin = () => { if (!useStore.getState().dragBase) st.beginLive(); };
+  // Static property slider (live while dragging, one undo step on release)
+  const bind = (path, def) => ({
+    value: path.reduce((o, k) => (o == null ? o : o[k]), clip) ?? def, def,
+    onBegin: begin,
+    onLive: (v) => { begin(); st.updateClipLive(id, (c) => { let o = c; for (const k of path.slice(0, -1)) { if (o[k] == null) o[k] = {}; o = o[k]; } o[path[path.length - 1]] = v; }); },
+    onCommit: () => st.endLive(),
+  });
+  // Animatable property slider with keyframe diamond
+  const bindAnim = (prop, def) => {
+    const animated = !!(clip.keyframes && clip.keyframes[prop] && clip.keyframes[prop].length);
     return {
-      value: get(), def,
-      onBegin: () => { if (!useStore.getState().dragBase) st.beginLive(); },
-      onLive: (v) => { if (!useStore.getState().dragBase) st.beginLive(); st.updateClipLive(id, (c) => { const o = path.slice(0, -1).reduce((x, k) => x[k], c); o[path[path.length - 1]] = v; }); },
+      value: evaluate(kfAst(clip, prop), lt ?? 0), def,
+      onBegin: begin,
+      onLive: (v) => { begin(); st.setAnimProp(id, prop, v, true); },
       onCommit: () => st.endLive(),
+      kf: { animated, on: lt !== null && !!kfAt(clip, prop, lt), toggle: () => st.toggleKeyframe(id, prop), disabled: lt === null },
     };
   };
   const set = (fn) => st.updateClip(id, fn);
   const visual = clip.type !== 'audio';
+  const pictureClip = clip.type === 'video' || clip.type === 'image';
   const audible = clip.type === 'audio' || (clip.type === 'video' && media?.hasAudio);
+  const times = keyframeTimes(clip);
+  const jump = (t) => { st.setPlaying(false); st.setPlayhead(clip.start + t); };
+  const prevKf = lt !== null ? [...times].reverse().find((t) => t < lt - 1e-3) : undefined;
+  const nextKf = lt !== null ? times.find((t) => t > lt + 1e-3) : undefined;
+  const kfNav = (
+    <span className="kf-nav">
+      <button title="Previous keyframe" disabled={prevKf === undefined} onClick={() => jump(prevKf)}>◀</button>
+      <button title="Next keyframe" disabled={nextKf === undefined} onClick={() => jump(nextKf)}>▶</button>
+    </span>
+  );
 
   return (
     <aside className="panel right">
@@ -38,6 +65,7 @@ export default function Inspector() {
         <div className="clip-meta">
           <span>Start {fmtShort(clip.start)}</span><span>Length {fmtShort(clip.duration)}</span>
           {media && media.kind !== 'image' && <span>Source in {fmtShort(clip.in)}</span>}
+          {lt === null && <span className="warn">Playhead outside clip: keyframing disabled</span>}
         </div>
 
         {clip.type === 'text' && (
@@ -63,52 +91,61 @@ export default function Inspector() {
         )}
 
         {visual && (
-          <Section title="Transform" right={<IconButton icon="reset" title="Reset transform" onClick={() => set((c) => { c.transform = defaultTransform(); })} />}>
-            <Slider label="Position X" min={-4000} max={4000} step={1} digits={0} unit="px" {...bind(['transform', 'x'], 0)} />
-            <Slider label="Position Y" min={-4000} max={4000} step={1} digits={0} unit="px" {...bind(['transform', 'y'], 0)} />
-            <Slider label="Scale" min={0.05} max={5} {...bind(['transform', 'scale'], 1)} />
-            <Slider label="Rotation" min={-180} max={180} step={0.5} digits={1} unit="°" {...bind(['transform', 'rotation'], 0)} />
-            <Slider label="Opacity" min={0} max={1} {...bind(['transform', 'opacity'], 1)} />
+          <Section title="Transform" right={<>{kfNav}<IconButton icon="reset" title="Reset transform" onClick={() => set((c) => { c.transform = defaultTransform(); if (c.keyframes) { for (const k of ['x', 'y', 'scale', 'rotation', 'opacity']) delete c.keyframes[k]; } })} /></>}>
+            <Slider label="Position X" min={-4000} max={4000} step={1} digits={0} unit="px" {...bindAnim('x', 0)} />
+            <Slider label="Position Y" min={-4000} max={4000} step={1} digits={0} unit="px" {...bindAnim('y', 0)} />
+            <Slider label="Scale" min={0.05} max={5} {...bindAnim('scale', 1)} />
+            <Slider label="Rotation" min={-360} max={360} step={0.5} digits={1} unit="°" {...bindAnim('rotation', 0)} />
+            <Slider label="Opacity" min={0} max={1} {...bindAnim('opacity', 1)} />
             <div className="row-btns">
               <button className="chip" onClick={() => set((c, p) => { const m = p.media.find((x) => x.id === c.mediaId); if (!m || !m.width) return; c.transform.scale = Math.max(p.width / m.width, p.height / m.height) / Math.min(p.width / m.width, p.height / m.height); c.transform.x = 0; c.transform.y = 0; })}>Fill frame</button>
               <button className="chip" onClick={() => set((c) => { c.transform.scale = 1; c.transform.x = 0; c.transform.y = 0; })}>Fit frame</button>
               <button className="chip" onClick={() => set((c) => { c.transform.x = 0; c.transform.y = 0; })}>Center</button>
             </div>
-            <p className="hint">Tip: drag the clip in the viewer to move it, scroll to scale. Hold Shift to disable center snapping.</p>
+            <p className="hint">◆ adds a keyframe at the playhead; once a property has keyframes, changing it at another time adds a new one. Drag in the viewer to move, scroll to scale.</p>
           </Section>
         )}
 
-        {(clip.type === 'video' || clip.type === 'image') && (
-          <Section title="Color" right={<IconButton icon="reset" title="Reset color" onClick={() => set((c) => { c.color = defaultColor(); })} />}>
-            <Slider label="Exposure" min={0} max={2} {...bind(['color', 'brightness'], 1)} />
-            <Slider label="Contrast" min={0} max={2} {...bind(['color', 'contrast'], 1)} />
-            <Slider label="Saturation" min={0} max={3} {...bind(['color', 'saturation'], 1)} />
-            <Slider label="Hue" min={-180} max={180} step={1} digits={0} unit="°" {...bind(['color', 'hue'], 0)} />
-            <Slider label="Temperature" min={-100} max={100} step={1} digits={0} {...bind(['color', 'temperature'], 0)} />
-            <Slider label="Tint" min={-100} max={100} step={1} digits={0} {...bind(['color', 'tint'], 0)} />
-            <div className="subhead">Gain (RGB balance)</div>
-            <Slider label="Red" min={0} max={2} {...bind(['color', 'gainR'], 1)} />
-            <Slider label="Green" min={0} max={2} {...bind(['color', 'gainG'], 1)} />
-            <Slider label="Blue" min={0} max={2} {...bind(['color', 'gainB'], 1)} />
-            <Slider label="Blur" min={0} max={40} step={0.5} digits={1} unit="px" {...bind(['color', 'blur'], 0)} />
+        {times.length > 0 && (
+          <Section title={`Keyframes (${times.length})`}>
+            <div className="kf-list">
+              {times.map((t) => {
+                const props = Object.keys(clip.keyframes).filter((p) => clip.keyframes[p].some((k) => Math.abs(k.t - t) < 1 / 120));
+                const first = clip.keyframes[props[0]].find((k) => Math.abs(k.t - t) < 1 / 120);
+                const here = lt !== null && Math.abs(lt - t) < 1 / 60;
+                return (
+                  <div key={t} className={'kf-row ' + (here ? 'here' : '')}>
+                    <button className="kf-time" onClick={() => jump(t)} title="Go to keyframe">◆ {fmtShort(t)}</button>
+                    <span className="kf-props">{props.map((p) => KF_PROPS[p].label.replace('Position ', '')).join(', ')}</span>
+                    <select value={first.ease || 'linear'} onChange={(e) => st.setKeyframeEase(id, t, e.target.value)} title="Interpolation to the next keyframe">{EASINGS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>
+                    <button className="kf-del" title="Delete keyframe" onClick={() => st.deleteKeyframesAt(id, t)}>✕</button>
+                  </div>
+                );
+              })}
+            </div>
           </Section>
         )}
+
+        {pictureClip && <ColorSection clip={clip} bind={bind} set={set} begin={begin} />}
+        {pictureClip && <KeySection clip={clip} bind={bind} set={set} />}
+        {pictureClip && <MaskSection clip={clip} bind={bind} set={set} />}
 
         {(clip.type === 'video' || clip.type === 'audio') && (
           <Section title="Speed">
             <Slider label="Speed" min={0.25} max={4} step={0.05} unit="×" value={clip.speed} def={1}
-              onBegin={() => { if (!useStore.getState().dragBase) st.beginLive(); }}
-              onLive={(v) => { if (!useStore.getState().dragBase) st.beginLive(); st.updateClipLive(id, (c, p) => { const m = p.media.find((x) => x.id === c.mediaId); const srcLen = c.duration * c.speed; c.speed = v; c.duration = Math.min(srcLen / v, maxClipDuration(c, m)); }); }}
+              onBegin={begin}
+              onLive={(v) => { begin(); st.updateClipLive(id, (c, p) => { const m = p.media.find((x) => x.id === c.mediaId); const srcLen = c.duration * c.speed; c.speed = v; c.duration = Math.min(srcLen / v, maxClipDuration(c, m)); }); }}
               onCommit={() => st.endLive()} />
             <div className="row-btns">{[0.5, 1, 1.5, 2, 3].map((v) => <button key={v} className={'chip ' + (Math.abs(clip.speed - v) < 0.01 ? 'active' : '')} onClick={() => set((c, p) => { const m = p.media.find((x) => x.id === c.mediaId); const srcLen = c.duration * c.speed; c.speed = v; c.duration = Math.min(srcLen / v, maxClipDuration(c, m)); })}>{v}×</button>)}</div>
           </Section>
         )}
 
         {audible && (
-          <Section title="Audio">
-            <Slider label="Volume" min={0} max={3} unit="" {...bind(['volume'], 1)} />
+          <Section title="Audio" right={kfNav}>
+            <Slider label="Volume" min={0} max={3} {...bindAnim('volume', 1)} />
             <Slider label="Fade in" min={0} max={Math.max(0.1, clip.duration / 2)} unit="s" {...bind(['fadeIn'], 0)} />
             <Slider label="Fade out" min={0} max={Math.max(0.1, clip.duration / 2)} unit="s" {...bind(['fadeOut'], 0)} />
+            <p className="hint">Track volume, pan, mute and solo are in the Mixer tab.</p>
           </Section>
         )}
 
@@ -133,6 +170,93 @@ export default function Inspector() {
         </div>
       </div>
     </aside>
+  );
+}
+
+function ColorSection({ clip, bind, set, begin }) {
+  const [tab, setTab] = useState('basic');
+  const st = useStore.getState();
+  const color = { ...defaultColor(), ...clip.color };
+  const live = (key) => (v) => { begin(); st.updateClipLive(clip.id, (c) => { c.color = { ...defaultColor(), ...c.color, [key]: v }; }); };
+  const commit = () => st.endLive();
+  const pickLut = async () => {
+    const file = await window.lumacut.openFileDialog('Load LUT', [{ name: '3D LUT (.cube)', extensions: ['cube'] }]);
+    if (!file) return;
+    try { await loadLut(file); set((c) => { c.color = { ...defaultColor(), ...c.color, lut: { path: file, name: file.split(/[\\/]/).pop(), intensity: 1 } }; }); }
+    catch (e) { st.notify('Could not load LUT: ' + (e.message || e), 'error'); }
+  };
+  return (
+    <Section title={'Color' + (isIdentityColor(clip.color) && !(clip.color?.blur > 0) ? '' : ' •')} right={<IconButton icon="reset" title="Reset all color" onClick={() => set((c) => { c.color = defaultColor(); })} />}>
+      <div className="seg small tabs4">{[['basic', 'Basic'], ['wheels', 'Wheels'], ['curves', 'Curves'], ['lut', 'LUT']].map(([k, n]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{n}</button>)}</div>
+      {tab === 'basic' && <>
+        <Slider label="Exposure" min={0} max={2} {...bind(['color', 'brightness'], 1)} />
+        <Slider label="Contrast" min={0} max={2} {...bind(['color', 'contrast'], 1)} />
+        <Slider label="Saturation" min={0} max={3} {...bind(['color', 'saturation'], 1)} />
+        <Slider label="Hue" min={-180} max={180} step={1} digits={0} unit="°" {...bind(['color', 'hue'], 0)} />
+        <Slider label="Temperature" min={-100} max={100} step={1} digits={0} {...bind(['color', 'temperature'], 0)} />
+        <Slider label="Tint" min={-100} max={100} step={1} digits={0} {...bind(['color', 'tint'], 0)} />
+        <div className="subhead">Gain (RGB balance)</div>
+        <Slider label="Red" min={0} max={2} {...bind(['color', 'gainR'], 1)} />
+        <Slider label="Green" min={0} max={2} {...bind(['color', 'gainG'], 1)} />
+        <Slider label="Blue" min={0} max={2} {...bind(['color', 'gainB'], 1)} />
+        <Slider label="Blur" min={0} max={40} step={0.5} digits={1} unit="px" {...bind(['color', 'blur'], 0)} />
+      </>}
+      {tab === 'wheels' && <>
+        <div className="wheels">
+          <ColorWheel label="Lift" value={color.lift} onBegin={begin} onLive={live('lift')} onCommit={commit} />
+          <ColorWheel label="Gamma" value={color.gamma} onBegin={begin} onLive={live('gamma')} onCommit={commit} />
+          <ColorWheel label="Gain" value={color.gain} onBegin={begin} onLive={live('gain')} onCommit={commit} />
+        </div>
+        <p className="hint">Lift = shadows, Gamma = midtones, Gain = highlights. Drag a puck toward a color to tint that range; the slider below sets its level. Turn on Scopes in the viewer to grade by the numbers.</p>
+      </>}
+      {tab === 'curves' && <CurveEditor curves={color.curves || defaultCurves()} onBegin={begin} onLive={live('curves')} onCommit={commit} />}
+      {tab === 'lut' && <>
+        {color.lut ? <>
+          <Field label="LUT"><span className="lut-name" title={color.lut.path}>{color.lut.name}</span><button className="chip" onClick={() => set((c) => { c.color = { ...c.color, lut: null }; })}>Remove</button></Field>
+          {lutError(color.lut.path) && <p className="hint warn">{lutError(color.lut.path)}</p>}
+          <Slider label="Intensity" min={0} max={1} {...bind(['color', 'lut', 'intensity'], 1)} />
+        </> : <p className="hint">Apply a creative or camera LUT (.cube 3D LUT), e.g. a log-to-Rec.709 conversion or a film look.</p>}
+        <button className="btn block" onClick={pickLut}><Icon name="open" /> {color.lut ? 'Replace' : 'Load'} .cube LUT…</button>
+      </>}
+    </Section>
+  );
+}
+
+function KeySection({ clip, bind, set }) {
+  const key = { ...defaultKey(), ...(clip.key || {}) };
+  const st = useStore.getState();
+  return (
+    <Section title={'Chroma Key' + (key.enabled ? ' •' : '')} defaultOpen={key.enabled}>
+      <Field label="Enable"><input type="checkbox" checked={key.enabled} onChange={(e) => set((c) => { c.key = { ...defaultKey(), ...(c.key || {}), enabled: e.target.checked }; })} />
+        <button className="chip" onClick={() => set((c) => { c.key = { ...defaultKey(), ...(c.key || {}), enabled: true, color: '#00b140' }; })}>Green</button>
+        <button className="chip" onClick={() => set((c) => { c.key = { ...defaultKey(), ...(c.key || {}), enabled: true, color: '#0047bb' }; })}>Blue</button></Field>
+      <Field label="Key color"><input type="color" value={key.color} onChange={(e) => set((c) => { c.key = { ...defaultKey(), ...(c.key || {}), color: e.target.value }; })} />
+        <button className="chip" title="Click the background in the viewer to sample it" onClick={() => { useStore.setState({ pickMode: { clipId: clip.id } }); st.notify('Click the screen color in the viewer'); }}>Eyedropper</button></Field>
+      <Slider label="Similarity" min={0.01} max={0.5} step={0.005} digits={3} {...bind(['key', 'similarity'], 0.12)} />
+      <Slider label="Smoothness" min={0} max={0.5} step={0.005} digits={3} {...bind(['key', 'blend'], 0.08)} />
+      <Slider label="Spill" min={0} max={1} {...bind(['key', 'spill'], 0.6)} />
+      <p className="hint">Put the green-screen clip on a track above the background. Raise Similarity until the screen disappears; use Smoothness for soft edges and Spill to remove green fringes.</p>
+    </Section>
+  );
+}
+
+function MaskSection({ clip, bind, set }) {
+  const m = { ...defaultMask(), ...(clip.mask || {}) };
+  const on = m.type !== 'none';
+  return (
+    <Section title={'Mask' + (on ? ' •' : '')} defaultOpen={on}>
+      <Field label="Shape"><div className="seg">{[['none', 'None'], ['rect', 'Rectangle'], ['ellipse', 'Ellipse']].map(([k, n]) => <button key={k} className={m.type === k ? 'active' : ''} onClick={() => set((c) => { c.mask = { ...defaultMask(), ...(c.mask || {}), type: k }; })}>{n}</button>)}</div></Field>
+      {on && <>
+        <Slider label="Center X" min={0} max={1} {...bind(['mask', 'cx'], 0.5)} />
+        <Slider label="Center Y" min={0} max={1} {...bind(['mask', 'cy'], 0.5)} />
+        <Slider label="Width" min={0.01} max={1.5} {...bind(['mask', 'w'], 0.6)} />
+        <Slider label="Height" min={0.01} max={1.5} {...bind(['mask', 'h'], 0.6)} />
+        <Slider label="Rotation" min={-180} max={180} step={1} digits={0} unit="°" {...bind(['mask', 'rotation'], 0)} />
+        <Slider label="Feather" min={0} max={0.5} step={0.005} digits={3} {...bind(['mask', 'feather'], 0.05)} />
+        {m.type === 'rect' && <Slider label="Roundness" min={0} max={1} {...bind(['mask', 'roundness'], 0.1)} />}
+        <Field label="Invert"><input type="checkbox" checked={m.invert} onChange={(e) => set((c) => { c.mask = { ...defaultMask(), ...(c.mask || {}), invert: e.target.checked }; })} /></Field>
+      </>}
+    </Section>
   );
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "lumacut",
   "productName": "LumaCut",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "LumaCut - a standalone desktop video editor with a multi-track timeline, color grading, text, transitions and FFmpeg export.",
   "author": "LumaCut contributors",
   "license": "MIT",
@@ -13,9 +13,10 @@
     "test": "node test/export.test.mjs",
     "test:e2e": "vite build && node test/e2e.cjs",
     "fetch-ffmpeg": "node scripts/fetch-ffmpeg.js",
-    "dist:win": "vite build && node scripts/fetch-ffmpeg.js win32 x64 && electron-builder --win --x64",
+    "dist:win": "vite build && node scripts/fetch-ffmpeg.js win32 x64 && node scripts/fetch-whisper.js && electron-builder --win --x64",
     "dist:linux": "vite build && node scripts/fetch-ffmpeg.js linux x64 && electron-builder --linux --x64",
-    "dist:mac": "vite build && node scripts/fetch-ffmpeg.js darwin arm64 && electron-builder --mac --arm64"
+    "dist:mac": "vite build && node scripts/fetch-ffmpeg.js darwin arm64 && electron-builder --mac --arm64",
+    "fetch-whisper": "node scripts/fetch-whisper.js"
   },
   "dependencies": {},
   "devDependencies": {
@@ -77,6 +78,15 @@
           "filter": [
             "ffmpeg.exe",
             "ffmpeg.LICENSE"
+          ]
+        },
+        {
+          "from": "vendor/whisper/win32-x64",
+          "to": "whisper",
+          "filter": [
+            "*.exe",
+            "*.dll",
+            "README.txt"
           ]
         }
       ]

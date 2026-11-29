@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const { Readable } = require('stream');
 const ff = require('./ffmpeg');
+const captions = require('./captions');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true, bypassCSP: true } },
@@ -98,15 +99,30 @@ function setupIpc() {
     const r = await dialog.showSaveDialog(win, { title: 'Export', defaultPath: path.join(app.getPath('videos'), defaultName), filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
     return r.canceled ? null : r.filePath;
   });
-  ipcMain.handle('export:writeTemp', async (_e, files) => {
-    const dir = fs.mkdtempSync(path.join(tempDir(), 'job-'));
-    return files.map((f) => {
-      const p = path.join(dir, f.name);
-      fs.writeFileSync(p, Buffer.from(f.dataUrl.split(',')[1], 'base64'));
+  // Write job files (text PNGs, masks, LUTs, graph, commands) into one folder; FFmpeg runs with it as cwd.
+  ipcMain.handle('export:writeTemp', async (_e, files, dir) => {
+    if (!dir) dir = fs.mkdtempSync(path.join(tempDir(), 'job-'));
+    const paths = files.map((f) => {
+      const p = path.join(dir, path.basename(f.name));
+      if (f.dataUrl) fs.writeFileSync(p, Buffer.from(f.dataUrl.split(',')[1], 'base64'));
+      else fs.writeFileSync(p, f.content, 'utf8');
       return p;
     });
+    return { dir, paths };
   });
-  ipcMain.handle('export:run', async (e, args, duration) => ff.exportVideo(args, duration, (p) => e.sender.send('export:progress', p)));
+  ipcMain.handle('export:run', async (e, args, duration, cwd) => ff.exportVideo(args, duration, (p) => e.sender.send('export:progress', p), cwd));
+  ipcMain.handle('file:readText', (_e, file) => fs.readFileSync(file, 'utf8'));
+  ipcMain.handle('dialog:openFile', async (_e, title, filters) => {
+    const r = await dialog.showOpenDialog(win, { title, properties: ['openFile'], filters });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  ipcMain.handle('file:saveText', async (_e, defaultName, text, filters) => {
+    const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('documents'), defaultName), filters });
+    if (r.canceled) return null;
+    fs.writeFileSync(r.filePath, text, 'utf8');
+    return r.filePath;
+  });
+  captions.setup(ipcMain, () => win, tempDir);
   ipcMain.handle('export:cancel', () => { ff.cancelExport(); return true; });
   ipcMain.handle('shell:showItem', (_e, file) => shell.showItemInFolder(file));
   ipcMain.handle('file:saveDataUrl', async (_e, dataUrl, defaultName) => {

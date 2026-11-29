@@ -1,6 +1,6 @@
 # LumaCut
 
-**LumaCut** is a standalone desktop video editor for Windows (also builds for Linux and macOS), inspired by the workflow of DaVinci Resolve and CapCut. It combines a multi-track timeline, real-time preview, color grading, text titles, transitions and FFmpeg-powered export in one installable `.exe` with **all dependencies bundled** (Electron runtime + FFmpeg). Nothing else needs to be installed.
+**LumaCut** is a standalone desktop video editor for Windows (also builds for Linux and macOS), inspired by the workflow of DaVinci Resolve and CapCut. It combines a multi-track timeline, keyframe animation, a color page (wheels, curves, LUTs, scopes), chroma key and masks, auto-captions, an audio mixer, transitions and FFmpeg-powered export in one `.exe` with **all dependencies bundled** (Electron runtime, FFmpeg, the whisper.cpp speech engine and its Visual C++ runtime). Nothing else needs to be installed.
 
 ![LumaCut editor](docs/screenshot.png)
 
@@ -29,10 +29,34 @@ Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push
 - Save the current frame as a PNG.
 - Project formats: 16:9 (720p/1080p/4K), 9:16 vertical for TikTok/Reels/Shorts, 1:1, 4:5, 21:9 or a custom size, at 23.976 to 60 fps.
 
-**Color and effects**
-- Per-clip grading: exposure, contrast, saturation, hue, temperature, tint, RGB gain balance and blur.
+**Keyframe animation**
+- Keyframe position, scale, rotation, opacity and volume with the ◆ button next to each property. After the first keyframe, changing a value at another time adds a new one automatically, including when you drag or scroll in the viewer.
+- Per-keyframe interpolation: Linear, Ease in-out, Ease in, Ease out, Hold.
+- Keyframe list in the Inspector, previous/next navigation, and diamonds on the timeline clips (click to jump).
+- Splitting and trimming clips keeps their animation in place.
+
+**Color page**
+- Basic: exposure, contrast, saturation, hue, temperature, tint, RGB gain and blur.
+- Color wheels: Lift / Gamma / Gain (shadows, midtones, highlights) with a master level on each.
+- Curves: Master, Red, Green and Blue, using monotone spline interpolation.
+- LUTs: load any 3D `.cube` LUT (camera log conversions, film looks) with an intensity control.
+- Scopes: waveform, RGB parade, vectorscope (with skin-tone line) and histogram, toggled from the viewer.
 - 12 one-click looks (CapCut-style filters): Vivid, Warm, Cool, B&W, Noir, Vintage, Cinematic, Faded, Teal & Orange, Moody, Dreamy…
-- What you see is what you export. The preview (SVG color matrix) and the render (FFmpeg `colorchannelmixer`/`lutrgb`) use the same color math.
+- What you see is what you export. The whole grade is baked into one 33³ 3D LUT, applied by a WebGL shader in the preview and by FFmpeg `lut3d` in the render. The automated tests check they match within about 2/255.
+
+**Chroma key and masks**
+- Green/blue-screen keying with an eyedropper, similarity, smoothness and spill suppression. The preview shader reimplements FFmpeg's `chromakey` and `despill` math, so the key looks the same in the export.
+- Shape masks (rectangle with rounded corners, or ellipse) with position, size, rotation, feather and invert.
+
+**Auto-captions**
+- Speech-to-text runs offline on your PC with whisper.cpp. Pick a model (Tiny / Base / Small / Medium, or English-only variants); it downloads on first use (75 MB to 1.5 GB), or you can import a model file.
+- 20+ languages with auto-detect, optional translation to English, and a maximum line length.
+- Captions land on their own track as editable text clips, with 4 styles (Classic, Bold pop, Yellow, Centered) and a "Apply to all" button.
+- Import and export `.srt` subtitles.
+
+**Audio mixer**
+- One channel strip per track with a fader (−∞ to +12 dB), pan, mute, solo and live peak meters, plus a master fader.
+- The mixer applies to playback and to the export. Pan uses the same equal-power law in both.
 
 **Transform, speed and audio**
 - Position, scale, rotation and opacity, plus Fit/Fill frame presets.
@@ -40,13 +64,14 @@ Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push
 - Per-clip volume (up to 300%), audio fade in/out, waveforms and video filmstrips on the timeline.
 
 **Text and transitions**
-- Text titles with presets (Title, Subtitle, Lower third, Outline, Neon, Minimal), font, size, weight, italic, alignment, color, outline, shadow and background box.
-- Transitions: Fade/Dissolve and Slide (left/right/up/down), as in, out or both, with adjustable duration.
+- Text titles with presets (Title, Subtitle, Lower third, Outline, Neon, Minimal), font, size, weight, italic, alignment, color, outline, shadow and background box. Text can be keyframed and transitioned like any clip.
+- 14 transitions: Fade/Dissolve; Slide left/right/up/down; Zoom in/out; Spin; Blur; Wipe right/left/down/up (soft edge); Circle (iris). Each can be in, out or both, with adjustable duration.
 
 **Media and export**
 - Imports MP4, MOV, MKV, WebM, AVI, MXF, MTS, FLV, WMV, MPG, MP3, WAV, AAC, M4A, FLAC, OGG, PNG, JPG, WebP, BMP, GIF, TIFF and more.
 - **Optimized media (proxies):** codecs the preview can't decode (ProRes, DNxHD, HEVC…) get an automatic H.264 proxy for smooth editing. Export always uses the original files.
 - Export to MP4 (H.264/H.265), MOV, WebM (VP9/Opus), animated GIF, MP3 or WAV.
+- Color-managed render: layers are composited in RGB. Each source is decoded with its own color matrix (BT.709 for HD, BT.601 for SD, as in the preview), and the output is encoded and tagged as BT.709.
 - Quality presets, resolution scaling (⅓× to 2×), custom in/out range, live progress and cancel.
 - Hardware encoding: NVIDIA NVENC, Intel Quick Sync and AMD AMF.
 
@@ -69,37 +94,48 @@ Requirements: Node.js 20+ (22 recommended) and Git.
 ```bash
 npm install
 npm run dev          # hot-reloading development build
-npm test             # export-engine tests: renders real videos through FFmpeg
+npm test             # export-engine tests: renders real videos through FFmpeg and checks pixels/audio
+npm run test:e2e     # drives the real app (needs a display; on Linux use xvfb-run)
 npm run dist:win     # -> release/LumaCut-Setup-x.y.z.exe and release/LumaCut-x.y.z-Portable.exe
 ```
 
-`dist:win` downloads a static Windows `ffmpeg.exe` (`scripts/fetch-ffmpeg.js`) and bundles it into `resources/ffmpeg/`. Building the Windows installer **on Linux** needs Wine with 32-bit support (`wine64` + `wine32:i386`). On Windows, or with the included GitHub Actions workflow, nothing extra is needed. Use `npm run dist:linux` or `npm run dist:mac` for the other platforms.
+`dist:win` downloads a static Windows `ffmpeg.exe` (`scripts/fetch-ffmpeg.js`) and the whisper.cpp CLI with its Visual C++ runtime DLLs (`scripts/fetch-whisper.js`), and bundles them into `resources/ffmpeg/` and `resources/whisper/`. Whisper models are not bundled; the app downloads them from Hugging Face on first use. Building the Windows installer **on Linux** needs Wine with 32-bit support (`wine64` + `wine32:i386`). On Windows, or with the included GitHub Actions workflow, nothing extra is needed. Use `npm run dist:linux` or `npm run dist:mac` for the other platforms.
 
 ## Architecture
 
 ```
 electron/        main process: window, media:// protocol (range requests for seeking),
-                 FFmpeg probe/thumbnail/waveform/proxy/export runner, project file I/O
+                 FFmpeg probe/thumbnail/waveform/proxy/export runner, project file I/O,
+                 captions.js (whisper.cpp model download + transcription)
 src/lib/         pure logic shared by preview and export
   model.js       project / track / clip data model
   store.js       Zustand store: editing operations, undo/redo, import, save/load
   engine.js      real-time preview compositor (canvas + <video> pool + WebAudio)
-  color.js       color-grading math → SVG filter (preview) and FFmpeg filters (export)
-  animation.js   transitions & audio fades (preview + FFmpeg expressions)
+  expr.js        expression trees: evaluated in JS for preview, printed as FFmpeg expressions for export
+  animation.js   keyframes + transitions → animated values; audio fades
+  color.js       grade pipeline (matrix, contrast, wheels, curves, .cube LUT) baked to one 3D LUT
+  fx.js          WebGL2 shader: chroma key + despill + 3D LUT (mirrors FFmpeg's filters)
+  mask.js        shape masks (shared canvas renderer)
   text.js        text renderer (canvas; rasterized to PNG for export)
-  exportGraph.js timeline → FFmpeg filter_complex graph + encoder arguments
-src/components/  React UI: TopBar, MediaPanel, Viewer, Inspector, Timeline, Dialogs
-test/            export.test.mjs (renders a multi-track project), e2e.cjs (drives the real app)
+  srt.js         subtitle import/export
+  exportGraph.js timeline → FFmpeg filter_complex graph, LUT and per-frame command files
+  exportRunner.js renders text/mask assets and runs an export job
+src/components/  React UI: TopBar, MediaPanel, Viewer, Inspector, Timeline, Dialogs,
+                 ColorTools (wheels, curves, scopes), Mixer, Captions
+test/            export.test.mjs (renders projects using every feature and checks pixels/audio),
+                 e2e.cjs (drives the real app and checks preview == export at sample points)
 ```
+
+![Auto-captions](docs/captions.png)
 
 ## Roadmap
 
-LumaCut covers the core editing workflow. Some areas of Resolve and CapCut are not built yet and are the natural next steps:
-- Keyframe animation for transform, opacity and color
-- Color wheels (lift/gamma/gain), curves, LUT (.cube) import and scopes (waveform/vectorscope)
-- More transitions (wipes, zoom, blur) and video effects (chroma key / green screen, masks, stabilization)
-- Auto-captions (speech-to-text), audio denoise and audio track mixer/meters
-- Linked audio/video clips, markers, and multi-clip compound clips
+Ideas for future versions:
+- Keyframeable color and effect parameters, Bézier keyframe curves
+- Node-based color correction, qualifiers and power windows (tracked masks)
+- Stabilization, speed ramps and optical-flow slow motion
+- Audio denoise, EQ and compressor per track; loudness normalization on export
+- Linked audio/video clips, markers and compound clips
 - Code signing and auto-update
 
 ## License

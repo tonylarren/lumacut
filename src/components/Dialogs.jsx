@@ -1,11 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useStore } from '../lib/store.js';
 import { Modal, Field, Icon } from './ui.jsx';
-import { EXPORT_FORMATS, ENCODERS, buildExport } from '../lib/exportGraph.js';
+import { EXPORT_FORMATS, ENCODERS } from '../lib/exportGraph.js';
+import { runExportJob } from '../lib/exportRunner.js';
 import { RESOLUTIONS, FRAME_RATES, projectDuration, fmtTime } from '../lib/model.js';
-import { drawTextClip } from '../lib/text.js';
 
-const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
 
 export function ExportDialog() {
   const project = useStore((s) => s.project);
@@ -24,22 +23,10 @@ export function ExportDialog() {
     if (!output) return;
     setState({ phase: 'running', progress: 0, output, error: null });
     try {
-      // 1) rasterise text clips at project resolution
-      const texts = project.clips.filter((c) => c.type === 'text');
-      const files = texts.map((c, i) => {
-        const cv = document.createElement('canvas'); cv.width = project.width; cv.height = project.height;
-        drawTextClip(cv.getContext('2d'), c, project.width, project.height, null);
-        return { name: `text_${i}.png`, dataUrl: cv.toDataURL('image/png') };
-      });
-      const paths = files.length ? await window.lumacut.writeTemp(files) : [];
-      const textPngs = Object.fromEntries(texts.map((c, i) => [c.id, paths[i]]));
-      // 2) build ffmpeg graph
-      const { args, graph, duration: d } = buildExport(project, {
+      const res = await runExportJob(project, {
         format: opts.format, quality: opts.quality, encoder: opts.encoder, width: outW, height: outH,
         rangeStart: opts.range === 'custom' ? opts.rangeStart : 0, rangeEnd: opts.range === 'custom' ? opts.rangeEnd : 0, output,
-      }, textPngs);
-      const [gpath] = await window.lumacut.writeTemp([{ name: 'graph.txt', dataUrl: 'data:text/plain;base64,' + b64(graph) }]);
-      const res = await window.lumacut.runExport(args.map((a) => (a === '__GRAPH__' ? gpath : a)), d);
+      });
       if (res.ok) setState((s) => ({ ...s, phase: 'done', progress: 1 }));
       else if (res.cancelled) setState((s) => ({ ...s, phase: 'idle' }));
       else setState((s) => ({ ...s, phase: 'error', error: res.log }));
@@ -56,7 +43,7 @@ export function ExportDialog() {
           : <><button className="btn" onClick={close}>Close</button><button className="btn primary" onClick={start}><Icon name="export" /> {state.phase === 'done' ? 'Export again' : 'Export'}</button></>}
       </>}>
       <div className={'form ' + (running ? 'disabled' : '')}>
-        <Field label="Format"><select value={opts.format} onChange={(e) => set('format', e.target.value)}>{EXPORT_FORMATS.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></Field>
+        <Field label="Format"><select value={opts.format} onChange={(e) => set('format', e.target.value)}>{EXPORT_FORMATS.filter((f) => !f.hidden).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></Field>
         {fmt.video && <Field label="Resolution"><select value={opts.scale} onChange={(e) => set('scale', +e.target.value)}>
           {[2, 1.5, 1, 2 / 3, 0.5, 1 / 3].map((s) => <option key={s} value={s}>{Math.round(project.width * s / 2) * 2} × {Math.round(project.height * s / 2) * 2}{s === 1 ? ' (project)' : ''}</option>)}
         </select></Field>}

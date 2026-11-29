@@ -1,33 +1,83 @@
-// Real-time preview compositor. Renders the timeline into a <canvas> at project resolution
-// using hidden <video>/<audio> elements, SVG color filters and WebAudio gain.
+// Real-time preview compositor. Renders the timeline into a <canvas> at project resolution using
+// hidden <video>/<audio> elements, a WebGL pass for key/grade, canvas masks, and a WebAudio mixer.
+// All animated values come from the same expressions the export uses (see animation.js / expr.js).
 import { isVisual, visualTrackOrder } from './model.js';
-import { svgFilter, isIdentityColor } from './color.js';
-import { transitionState, audioFadeGain } from './animation.js';
-import { drawTextClip } from './text.js';
+import { isIdentityColor, bakeLut, keyUV, isGreenish } from './color.js';
+import { clipAnim, animAt, audioFadeGain, kfAst, wipeAlpha, WIPE_EDGE } from './animation.js';
+import { evaluate } from './expr.js';
+import { renderTextImage } from './text.js';
+import { renderMask, hasMask } from './mask.js';
 import { mediaUrl } from './store.js';
-import { clipBox } from './exportGraph.js';
+import { baseBox, exprRange, audibleTracks, panMatrix } from './exportGraph.js';
+import { FxGL } from './fx.js';
+import { getLut, onLutLoaded } from './luts.js';
+
+const makeCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
 export class PreviewEngine {
   constructor(canvas, onNeedsRedraw) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onNeedsRedraw = onNeedsRedraw;
-    this.players = new Map(); // clipId -> { el, src, gain }
-    this.images = new Map(); // path -> HTMLImageElement
-    this.filters = new Map(); // clipId -> key
+    this.players = new Map(); // clipId -> { el, src, gain, trackId }
+    this.images = new Map();
+    this.anims = new WeakMap(); // clip object -> { anim, smax, vol }
+    this.texts = new Map(); // clipId -> { key, img }
+    this.masks = new Map(); // clipId -> { key, canvas }
+    this.grades = new Map(); // clipId -> { key, lut }
+    this.work = makeCanvas(2, 2);
+    try { this.fx = new FxGL(); if (!this.fx.ok) this.fx = null; } catch (e) { console.warn('WebGL effects unavailable', e); this.fx = null; }
     try { this.audio = new AudioContext(); } catch (_) { this.audio = null; }
-    this.svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    this.svg.setAttribute('width', '0'); this.svg.setAttribute('height', '0');
-    this.svg.style.position = 'absolute'; this.svg.style.pointerEvents = 'none';
-    this.defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-    this.svg.appendChild(this.defs);
-    document.body.appendChild(this.svg);
+    this.tracks = new Map(); // trackId -> { input, gain, splitter... }
+    if (this.audio) {
+      this.master = { gain: this.audio.createGain(), analyser: this.audio.createAnalyser() };
+      this.master.analyser.fftSize = 1024;
+      this.master.gain.connect(this.master.analyser).connect(this.audio.destination);
+    }
+    this.offLut = onLutLoaded(() => { this.grades.clear(); this.onNeedsRedraw(); });
   }
 
   destroy() {
     for (const p of this.players.values()) { p.el.pause(); p.el.removeAttribute('src'); p.el.load(); }
-    this.players.clear(); this.svg.remove();
+    this.players.clear();
+    this.offLut && this.offLut();
     if (this.audio) this.audio.close();
+  }
+
+  // ---------------- audio mixer ----------------
+  trackBus(trackId) {
+    let t = this.tracks.get(trackId);
+    if (t || !this.audio) return t;
+    const a = this.audio;
+    // Stereo pan identical to StereoPannerNode math (and the FFmpeg pan matrix in export)
+    t = { input: a.createGain(), gain: a.createGain(), split: a.createChannelSplitter(2), merge: a.createChannelMerger(2), ll: a.createGain(), lr: a.createGain(), rl: a.createGain(), rr: a.createGain(), analyser: a.createAnalyser() };
+    t.analyser.fftSize = 1024;
+    t.input.channelCount = 2; t.input.channelCountMode = 'explicit'; t.input.channelInterpretation = 'speakers';
+    t.input.connect(t.gain).connect(t.split);
+    t.split.connect(t.ll, 0); t.split.connect(t.lr, 1); t.split.connect(t.rl, 0); t.split.connect(t.rr, 1);
+    t.ll.connect(t.merge, 0, 0); t.lr.connect(t.merge, 0, 0); t.rl.connect(t.merge, 0, 1); t.rr.connect(t.merge, 0, 1);
+    t.merge.connect(t.analyser); t.merge.connect(this.master.gain);
+    this.tracks.set(trackId, t);
+    return t;
+  }
+  updateMixer(project) {
+    if (!this.audio) return;
+    const audible = audibleTracks(project);
+    for (const tr of project.tracks) {
+      const b = this.trackBus(tr.id);
+      b.gain.gain.value = audible[tr.id] ? (tr.volume ?? 1) : 0;
+      const pm = panMatrix(tr.pan || 0);
+      b.ll.gain.value = pm.ll; b.lr.gain.value = pm.lr; b.rl.gain.value = pm.rl; b.rr.gain.value = pm.rr;
+    }
+    this.master.gain.gain.value = project.masterVolume ?? 1;
+  }
+  /** Peak levels in dBFS for meters: { [trackId]: dB, master: dB } */
+  levels() {
+    const out = {};
+    const peak = (an) => { const buf = new Float32Array(an.fftSize); an.getFloatTimeDomainData(buf); let m = 0; for (let i = 0; i < buf.length; i++) m = Math.max(m, Math.abs(buf[i])); return m > 0 ? 20 * Math.log10(m) : -100; };
+    for (const [id, t] of this.tracks) out[id] = peak(t.analyser);
+    if (this.master) out.master = peak(this.master.analyser);
+    return out;
   }
 
   player(clip, media) {
@@ -40,9 +90,14 @@ export class PreviewEngine {
       el.addEventListener('seeked', () => this.onNeedsRedraw());
       el.addEventListener('loadeddata', () => this.onNeedsRedraw());
       let gain = null;
-      if (this.audio) { try { const node = this.audio.createMediaElementSource(el); gain = this.audio.createGain(); node.connect(gain).connect(this.audio.destination); } catch (_) { gain = null; } }
-      p = { el, src, gain };
+      if (this.audio) { try { const node = this.audio.createMediaElementSource(el); gain = this.audio.createGain(); node.connect(gain); } catch (_) { gain = null; } }
+      p = { el, src, gain, trackId: null };
       this.players.set(clip.id, p);
+    }
+    if (p.gain && p.trackId !== clip.trackId) {
+      try { p.gain.disconnect(); } catch (_) {}
+      const bus = this.trackBus(clip.trackId); if (bus) p.gain.connect(bus.input);
+      p.trackId = clip.trackId;
     }
     return p;
   }
@@ -53,18 +108,14 @@ export class PreviewEngine {
     return img;
   }
 
-  filterFor(clip) {
-    const c = clip.color;
-    if (!c || isIdentityColor({ ...c, blur: 0 })) return c && c.blur > 0 ? `blur(${c.blur}px)` : 'none';
-    const id = 'lcf_' + clip.id;
-    const key = JSON.stringify(c);
-    if (this.filters.get(clip.id) !== key) {
-      let node = this.defs.querySelector('#' + id);
-      if (node) node.remove();
-      this.defs.insertAdjacentHTML('beforeend', svgFilter(id, c));
-      this.filters.set(clip.id, key);
+  animOf(clip, W, H, fps) {
+    let a = this.anims.get(clip);
+    if (!a) {
+      const anim = clipAnim(clip, W, H);
+      a = { anim, smax: Math.max(0.01, exprRange(anim.scale, clip.duration, fps).max), vol: kfAst(clip, 'volume') };
+      this.anims.set(clip, a);
     }
-    return `url(#${id})` + (c.blur > 0 ? ` blur(${c.blur}px)` : '');
+    return a;
   }
 
   /** Sync media elements to time t. */
@@ -72,6 +123,7 @@ export class PreviewEngine {
     const media = Object.fromEntries(project.media.map((m) => [m.id, m]));
     const tracks = Object.fromEntries(project.tracks.map((x) => [x.id, x]));
     const alive = new Set();
+    this.updateMixer(project);
     if (this.audio && playing && this.audio.state === 'suspended') this.audio.resume();
     for (const c of project.clips) {
       if (c.type !== 'video' && c.type !== 'audio') continue;
@@ -85,8 +137,9 @@ export class PreviewEngine {
       const p = this.player(c, m);
       const el = p.el;
       const src = c.in + Math.max(0, lt) * c.speed;
-      const g = tr && (tr.muted || (c.type === 'video' && tr.hidden)) ? 0 : c.volume * audioFadeGain(c, Math.max(0, lt));
-      if (p.gain) p.gain.gain.value = g; else el.volume = Math.max(0, Math.min(1, g));
+      const a = this.animOf(c, project.width, project.height, project.fps);
+      const g = tr && c.type === 'video' && tr.hidden ? 0 : Math.max(0, evaluate(a.vol, Math.max(0, lt))) * audioFadeGain(c, Math.max(0, lt));
+      if (p.gain) p.gain.gain.value = g; else el.volume = Math.max(0, Math.min(1, g * (tr && !tr.muted ? (tr.volume ?? 1) : 0)));
       if (active) {
         if (Math.abs(el.playbackRate - c.speed) > 1e-3) el.playbackRate = c.speed;
         if (playing) {
@@ -98,13 +151,85 @@ export class PreviewEngine {
         }
       } else {
         if (!el.paused) el.pause();
-        if (soon && Math.abs(el.currentTime - c.in) > 0.1 && !el.seeking) el.currentTime = c.in; // pre-roll
+        if (soon && Math.abs(el.currentTime - c.in) > 0.1 && !el.seeking) el.currentTime = c.in;
       }
     }
-    for (const [id, p] of this.players) if (!alive.has(id)) { p.el.pause(); p.el.removeAttribute('src'); p.el.load(); this.players.delete(id); }
+    for (const [id, p] of this.players) if (!alive.has(id)) { p.el.pause(); p.el.removeAttribute('src'); p.el.load(); try { p.gain && p.gain.disconnect(); } catch (_) {} this.players.delete(id); }
   }
 
   pause() { for (const p of this.players.values()) if (!p.el.paused) p.el.pause(); }
+
+  textImage(clip, smax) {
+    const res = Math.max(1, smax);
+    const key = JSON.stringify(clip.text) + '|' + res;
+    let e = this.texts.get(clip.id);
+    if (!e || e.key !== key) { e = { key, img: renderTextImage(clip, res, makeCanvas) }; this.texts.set(clip.id, e); }
+    return e.img;
+  }
+  gradeLut(clip) {
+    if (!clip.color || isIdentityColor(clip.color)) return null;
+    const userLut = clip.color.lut ? getLut(clip.color.lut.path) : null;
+    if (clip.color.lut && clip.color.lut.path && !userLut) { /* still loading: grade without it for now */ }
+    const key = JSON.stringify(clip.color) + (userLut ? '|L' : '');
+    let e = this.grades.get(clip.id);
+    if (!e || e.key !== key) { e = { key, lut: bakeLut(clip.color, userLut, 33) }; this.grades.set(clip.id, e); }
+    return { key: clip.id + key, lut: e.lut };
+  }
+  maskCanvas(clip, w, h) {
+    const key = JSON.stringify(clip.mask) + `|${w}x${h}`;
+    let e = this.masks.get(clip.id);
+    if (!e || e.key !== key) { e = { key, canvas: renderMask(clip.mask, w, h, makeCanvas) }; this.masks.set(clip.id, e); }
+    return e.canvas;
+  }
+
+  /** Apply key/grade/mask/wipes into an offscreen canvas of size w x h. */
+  process(clip, src, w, h, st) {
+    let out = src;
+    const keyOn = clip.key && clip.key.enabled && clip.type !== 'text';
+    const lut = clip.type !== 'text' ? this.gradeLut(clip) : null;
+    if ((keyOn || lut) && this.fx) {
+      out = this.fx.process(src, w, h, {
+        key: keyOn ? { uv: keyUV(clip.key.color), sim: clip.key.similarity, blend: clip.key.blend, spill: clip.key.spill, green: isGreenish(clip.key.color) } : null,
+        lut,
+      });
+    }
+    const masked = hasMask(clip) && clip.type !== 'text';
+    if (!masked && !st.wipes.length) return out;
+    const wk = this.work;
+    if (wk.width !== w || wk.height !== h) { wk.width = w; wk.height = h; }
+    const c = wk.getContext('2d');
+    c.globalCompositeOperation = 'source-over'; c.clearRect(0, 0, w, h);
+    c.drawImage(out, 0, 0, w, h);
+    c.globalCompositeOperation = 'destination-in';
+    if (masked) c.drawImage(this.maskCanvas(clip, w, h), 0, 0);
+    for (const wp of st.wipes) {
+      const f = WIPE_EDGE, p = wp.p;
+      let g;
+      if (wp.type === 'iris') {
+        const hd = Math.hypot(w, h) / 2, r1 = Math.max(1e-3, p * (1 + f)) * hd;
+        g = c.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, r1);
+        g.addColorStop(0, `rgba(255,255,255,${wipeAlpha('iris', p, 0.5, 0.5, w / h)})`);
+        const r0 = (p * (1 + f) - f) * hd;
+        if (r0 > 0) g.addColorStop(Math.min(1, r0 / r1), 'rgba(255,255,255,1)');
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+      } else {
+        const horiz = wp.type === 'wipe-right' || wp.type === 'wipe-left';
+        g = horiz ? c.createLinearGradient(0, 0, w, 0) : c.createLinearGradient(0, 0, 0, h);
+        // piecewise-linear alpha along the axis, sampled at its breakpoints
+        const pts = new Set([0, 1]);
+        const u0 = p * (1 + f) - f, u1 = p * (1 + f);
+        const flip = wp.type === 'wipe-left' || wp.type === 'wipe-up';
+        for (const u of [u0, u1]) { const s = flip ? 1 - u : u; if (s > 0 && s < 1) pts.add(s); }
+        for (const s of [...pts].sort((a, b) => a - b)) {
+          const al = horiz ? wipeAlpha(wp.type, p, s, 0.5) : wipeAlpha(wp.type, p, 0.5, s);
+          g.addColorStop(s, `rgba(255,255,255,${al})`);
+        }
+      }
+      c.fillStyle = g; c.fillRect(0, 0, w, h);
+    }
+    c.globalCompositeOperation = 'source-over';
+    return wk;
+  }
 
   /** Draw frame at time t. selection: array of clip ids to outline. */
   draw(project, t, selection = [], outline = true) {
@@ -112,7 +237,7 @@ export class PreviewEngine {
     const W = project.width, H = project.height;
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1; ctx.filter = 'none';
+    ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.globalCompositeOperation = 'source-over';
     ctx.fillStyle = project.background || '#000'; ctx.fillRect(0, 0, W, H);
     const media = Object.fromEntries(project.media.map((m) => [m.id, m]));
     const boxes = [];
@@ -122,30 +247,34 @@ export class PreviewEngine {
         if (c.trackId !== track.id || !isVisual(c)) continue;
         const lt = t - c.start;
         if (lt < 0 || lt >= c.duration) continue;
-        const st = transitionState(c, lt, W, H);
+        const { anim, smax } = this.animOf(c, W, H, project.fps);
+        const st = animAt(anim, lt);
+        const m = media[c.mediaId];
+        let src, srcW, srcH, textSize = null;
         if (c.type === 'text') {
-          drawTextClip(ctx, c, W, H, st);
-          ctx.save(); ctx.font = `${c.text.italic ? 'italic ' : ''}${c.text.weight} ${c.text.size}px ${c.text.font}`;
-          const tw = (Math.max(1, ...String(c.text.content).split('\n').map((l) => ctx.measureText(l).width)) + c.text.size * 0.4) * c.transform.scale;
-          ctx.restore();
-          const th = c.text.size * c.text.lineHeight * String(c.text.content).split('\n').length * c.transform.scale;
-          boxes.push({ id: c.id, cx: W / 2 + c.transform.x + st.dx, cy: H / 2 + c.transform.y + st.dy, w: tw, h: th, rot: c.transform.rotation });
-          continue;
+          const ti = this.textImage(c, smax);
+          src = ti.canvas; srcW = ti.canvas.width; srcH = ti.canvas.height; textSize = { w: ti.w, h: ti.h };
+        } else {
+          if (!m) continue;
+          if (c.type === 'image') { src = this.image(m.path); if (!src.complete || !src.naturalWidth) continue; srcW = src.naturalWidth; srcH = src.naturalHeight; }
+          else { const p = this.players.get(c.id); if (!p || p.el.readyState < 2) continue; src = p.el; srcW = p.el.videoWidth; srcH = p.el.videoHeight; }
         }
-        const m = media[c.mediaId]; if (!m) continue;
-        let src;
-        if (c.type === 'image') { src = this.image(m.path); if (!src.complete || !src.naturalWidth) continue; }
-        else { const p = this.players.get(c.id); if (!p || p.el.readyState < 2) continue; src = p.el; }
-        const { w, h } = clipBox(c, m, W, H);
-        const cx = W / 2 + c.transform.x + st.dx, cy = H / 2 + c.transform.y + st.dy;
+        const bb = baseBox(c, m, W, H, textSize);
+        const w = bb.w * st.scale, h = bb.h * st.scale;
+        // processing resolution: like the export (box at max scale), capped by the source size
+        const k = Math.min(1, srcW / Math.max(1, bb.w * smax), 1920 / Math.max(1, bb.w * smax));
+        const pw = Math.max(2, Math.round(bb.w * smax * k)), ph = Math.max(2, Math.round(bb.h * smax * k));
+        const img = this.process(c, src, pw, ph, st);
+        const cx = W / 2 + st.x, cy = H / 2 + st.y;
         ctx.save();
         ctx.translate(cx, cy);
-        ctx.rotate((c.transform.rotation * Math.PI) / 180);
-        ctx.globalAlpha = Math.max(0, Math.min(1, c.transform.opacity * st.alpha));
-        ctx.filter = this.filterFor(c);
-        ctx.drawImage(src, -w / 2, -h / 2, w, h);
+        ctx.rotate((st.rotation * Math.PI) / 180);
+        ctx.globalAlpha = st.opacity;
+        const blur = st.blur * (st.scale / smax);
+        ctx.filter = blur > 0.05 ? `blur(${blur.toFixed(2)}px)` : 'none';
+        ctx.drawImage(img, -w / 2, -h / 2, w, h);
         ctx.restore();
-        boxes.push({ id: c.id, cx, cy, w, h, rot: c.transform.rotation });
+        boxes.push({ id: c.id, cx, cy, w, h, rot: st.rotation });
       }
     }
     this.boxes = boxes;
@@ -170,5 +299,10 @@ export class PreviewEngine {
       if (Math.abs(lx) <= b.w / 2 && Math.abs(ly) <= b.h / 2) return b.id;
     }
     return null;
+  }
+  /** Color of the composited frame at a project-space point (eyedropper). */
+  pick(x, y) {
+    const d = this.ctx.getImageData(Math.max(0, Math.min(this.canvas.width - 1, Math.round(x))), Math.max(0, Math.min(this.canvas.height - 1, Math.round(y))), 1, 1).data;
+    return '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
   }
 }

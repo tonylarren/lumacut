@@ -51,6 +51,14 @@ async function probe(file) {
   if (vline) {
     const line = vline[1];
     info.videoCodec = line.split(/[\s,(]/)[0];
+    // pixel format + color tags, e.g. "yuv420p(tv, bt709, progressive)" or "yuvj420p(pc, bt470bg/bt470bg/smpte170m)"
+    const pf = /,\s*([a-z0-9]+)\(([^)]*)\)/.exec(line) || /,\s*(yuv[a-z0-9]*|rgb[a-z0-9]*|gbr[a-z0-9]*|nv12|p010le)\b/.exec(line);
+    if (pf) {
+      info.pixFmt = pf[1];
+      const tags = (pf[2] || '').split(/[,/]/).map((x) => x.trim());
+      info.colorRange = tags.includes('pc') ? 'pc' : tags.includes('tv') ? 'tv' : null;
+      info.colorMatrix = tags.find((x) => ['bt709', 'bt470bg', 'smpte170m', 'bt2020nc', 'bt2020c', 'fcc', 'smpte240m', 'bt601'].includes(x)) || null;
+    }
     const wh = /,\s*(\d{2,5})x(\d{2,5})/.exec(line);
     if (wh) { info.width = +wh[1]; info.height = +wh[2]; }
     const fps = /([\d.]+)\s*fps/.exec(line) || /([\d.]+)\s*tbr/.exec(line);
@@ -108,9 +116,9 @@ async function proxy(file, cacheDir, onProgress, duration) {
 }
 
 let currentExport = null;
-function exportVideo(args, duration, onProgress) {
+function exportVideo(args, duration, onProgress, cwd) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath(), ['-hide_banner', '-y', '-progress', 'pipe:1', '-nostats', ...args], { windowsHide: true });
+    const proc = spawn(ffmpegPath(), ['-hide_banner', '-y', '-progress', 'pipe:1', '-nostats', ...args], { windowsHide: true, cwd: cwd || undefined });
     currentExport = proc;
     let log = '';
     let buf = '';

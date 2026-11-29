@@ -12,7 +12,7 @@ export const RESOLUTIONS = [
 ];
 export const FRAME_RATES = [23.976, 24, 25, 29.97, 30, 50, 60];
 
-export const defaultColor = () => ({ brightness: 1, contrast: 1, saturation: 1, hue: 0, temperature: 0, tint: 0, gainR: 1, gainG: 1, gainB: 1, blur: 0 });
+export const defaultColor = () => ({ brightness: 1, contrast: 1, saturation: 1, hue: 0, temperature: 0, tint: 0, gainR: 1, gainG: 1, gainB: 1, blur: 0, lift: { x: 0, y: 0, m: 0 }, gamma: { x: 0, y: 0, m: 0 }, gain: { x: 0, y: 0, m: 0 }, curves: { m: [[0, 0], [1, 1]], r: [[0, 0], [1, 1]], g: [[0, 0], [1, 1]], b: [[0, 0], [1, 1]] }, lut: null });
 export const defaultTransform = () => ({ x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 });
 export const defaultText = () => ({ content: 'Your text', font: 'Segoe UI, Arial, sans-serif', size: 96, weight: 700, italic: false, color: '#ffffff', align: 'center', strokeWidth: 0, strokeColor: '#000000', shadow: 0.5, bgEnabled: false, bgColor: '#000000', bgOpacity: 0.6, lineHeight: 1.2 });
 
@@ -24,13 +24,14 @@ export function newProject() {
     background: '#000000',
     media: [],
     tracks: [
-      { id: uid('trk'), type: 'video', name: 'V2', muted: false, hidden: false, locked: false },
-      { id: uid('trk'), type: 'video', name: 'V1', muted: false, hidden: false, locked: false },
-      { id: uid('trk'), type: 'audio', name: 'A1', muted: false, hidden: false, locked: false },
-      { id: uid('trk'), type: 'audio', name: 'A2', muted: false, hidden: false, locked: false },
+      { id: uid('trk'), type: 'video', name: 'V2', muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 },
+      { id: uid('trk'), type: 'video', name: 'V1', muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 },
+      { id: uid('trk'), type: 'audio', name: 'A1', muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 },
+      { id: uid('trk'), type: 'audio', name: 'A2', muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 },
     ],
     clips: [],
     markers: [],
+    masterVolume: 1,
   };
 }
 // NOTE: tracks are ordered top -> bottom as displayed. For video, the LAST video track
