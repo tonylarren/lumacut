@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git push origin v*)",
+      "Bash(git push origin refs/tags/v*)",
+      "Bash(git -c push.negotiate=true push origin v*)",
+      "Bash(git -c push.negotiate=true push origin refs/tags/v*)",
+      "Bash(gh api repos/tonylarren/lumacut/git/refs *)"
+    ]
+  }
+}
