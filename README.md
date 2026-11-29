@@ -11,7 +11,25 @@
 | `LumaCut-Setup-<version>.exe` | Windows installer (choose install folder, Start-menu + desktop shortcuts, `.lumacut` file association) |
 | `LumaCut-<version>-Portable.exe` | Single-file portable app, no installation needed |
 
-Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push a tag `v*`, the workflow attaches them to a GitHub Release. The executables are not code-signed, so Windows SmartScreen will warn on first launch (*More info → Run anyway*).
+Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push a tag `v*`, the workflow attaches them to a GitHub Release.
+
+### In-app updates
+
+Open **App settings** (the ↻ button in the top bar) → **Check for updates** → **Download** → **Restart & update**. LumaCut also checks quietly at start-up (you can turn this off) and shows a banner when a new version is out.
+- **Installed version:** uses electron-updater (`latest.yml` + SHA-512 check). The update installs silently on restart, keeping your projects and settings.
+- **Portable version:** downloads the new portable `.exe`, verifies it against the release's `SHA256SUMS.txt`, and replaces the file you launched once LumaCut closes, then restarts it.
+
+**Publishing an update** (maintainers):
+
+```bash
+npm version 0.4.1          # bumps package.json and creates the tag v0.4.1
+git push --follow-tags     # CI builds and publishes the release with the update files
+```
+
+The app reads releases from the repository in `package.json` → `lumacutUpdates` (and `build.publish`), so releases must be readable without a login. Either make the repository public, or keep it private and publish to a separate public releases repository:
+1. Create the public repository.
+2. Point `lumacutUpdates` and `build.publish` at it.
+3. Set the Actions variable `RELEASE_REPO` (owner/name) and the secret `RELEASES_TOKEN` (a fine-grained token with *Contents: read & write* on that repository). The executables are not code-signed, so Windows SmartScreen will warn on first launch (*More info → Run anyway*).
 
 ## Features
 

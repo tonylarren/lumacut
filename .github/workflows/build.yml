@@ -30,19 +30,40 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
+      - name: Check tag matches package.json version (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if [ "v$v" != "${GITHUB_REF_NAME}" ]; then echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version $v (use: npm version x.y.z)"; exit 1; fi
       - name: Build Windows installer + portable .exe
         run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Checksums
+        shell: bash
+        run: cd release && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
       - uses: actions/upload-artifact@v4
         with:
           name: LumaCut-Windows
           path: |
             release/*.exe
+            release/*.blockmap
+            release/latest.yml
+            release/SHA256SUMS.txt
           if-no-files-found: error
+      # In-app updates read the latest GitHub Release:
+      #  - installed app (electron-updater): installer + latest.yml + .blockmap
+      #  - portable app: the portable .exe + SHA256SUMS.txt
+      # Publishes to this repository, or to a public releases repository when the RELEASE_REPO
+      # variable and the RELEASES_TOKEN secret are set (lets the source repository stay private).
       - name: Publish GitHub release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" release/*.exe --title "LumaCut ${GITHUB_REF_NAME}" --generate-notes
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release/*.exe release/*.blockmap release/latest.yml release/SHA256SUMS.txt \
+            --repo "$RELEASE_REPO" --title "LumaCut ${GITHUB_REF_NAME}" \
+            --notes "Install LumaCut-Setup (recommended) or run the Portable .exe. Existing copies update from App settings → Updates."

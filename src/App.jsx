@@ -6,6 +6,7 @@ import Viewer from './components/Viewer.jsx';
 import Inspector from './components/Inspector.jsx';
 import Timeline from './components/Timeline.jsx';
 import { ExportDialog, SettingsDialog } from './components/Dialogs.jsx';
+import { AppSettingsDialog, useUpdateState, installUpdateFlow } from './components/AppSettings.jsx';
 import { openProjectFlow, importFlow, confirmDiscard } from './lib/actions.js';
 import { projectDuration } from './lib/model.js';
 import { Icon } from './components/ui.jsx';
@@ -113,6 +114,8 @@ export default function App() {
       <Timeline />
       {dialog === 'export' && <ExportDialog />}
       {dialog === 'settings' && <SettingsDialog />}
+      {dialog === 'app' && <AppSettingsDialog />}
+      <UpdatePrompt />
       {fileDrag && <div className="file-drop-overlay"><div><Icon name="import" size={40} /><b>Drop to import</b><span>Drop on the timeline to import and place the clip there</span></div></div>}
       {toast && <div className={'toast ' + toast.kind} key={toast.id} onClick={() => useStore.setState({ toast: null })}>{toast.msg}</div>}
       {restore && (
@@ -122,6 +125,26 @@ export default function App() {
           <button className="btn" onClick={() => setRestore(null)}>Dismiss</button>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Small banner when the automatic check finds a new version (once per version). */
+function UpdatePrompt() {
+  const u = useUpdateState();
+  const dialog = useStore((s) => s.dialog);
+  const [hidden, setHidden] = useState(null);
+  if (!u || dialog === 'app' || !u.version || hidden === u.version + u.status) return null;
+  if (u.status !== 'available' && u.status !== 'ready') return null;
+  return (
+    <div className="update-banner">
+      <Icon name="update" size={16} />
+      {u.status === 'available' ? <>LumaCut {u.version} is available.</> : <>LumaCut {u.version} is ready to install.</>}
+      {u.status === 'available'
+        ? <button className="btn primary" onClick={() => { window.lumacut.downloadUpdate(); useStore.getState().setDialog('app'); }}>Download</button>
+        : <button className="btn primary" onClick={installUpdateFlow}>Restart & update</button>}
+      <button className="btn" onClick={() => useStore.getState().setDialog('app')}>Details</button>
+      <button className="icon-btn" title="Later" onClick={() => setHidden(u.version + u.status)}>✕</button>
     </div>
   );
 }

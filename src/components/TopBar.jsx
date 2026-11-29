@@ -2,9 +2,12 @@ import React from 'react';
 import { useStore } from '../lib/store.js';
 import { IconButton, Icon } from './ui.jsx';
 import { confirmDiscard, openProjectFlow, importFlow } from '../lib/actions.js';
+import { useUpdateState } from './AppSettings.jsx';
 
 export default function TopBar() {
   const s = useStore();
+  const u = useUpdateState();
+  const updateReady = u && ['available', 'downloading', 'ready'].includes(u.status);
   return (
     <header className="topbar">
       <div className="brand"><span className="logo"><Icon name="film" size={18} /></span>LumaCut</div>
@@ -26,7 +29,11 @@ export default function TopBar() {
       </div>
       <div className="tb-group right">
         {s.importing > 0 && <span className="busy">Importing {s.importing}…</span>}
-        <IconButton icon="gear" title="Project settings" onClick={() => s.setDialog('settings')} />
+        <IconButton icon="gear" label="Project" title="Project settings (resolution, frame rate, color space)" onClick={() => s.setDialog('settings')} />
+        <span className="badge-wrap">
+          <IconButton icon="update" title={updateReady ? `Update ${u.version} available` : 'App settings & updates'} onClick={() => s.setDialog('app')} />
+          {updateReady && <span className="dot-badge" />}
+        </span>
         <button className="btn primary" onClick={() => s.setDialog('export')}><Icon name="export" /> Export</button>
       </div>
     </header>

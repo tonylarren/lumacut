@@ -5,6 +5,7 @@ const os = require('os');
 const { Readable } = require('stream');
 const ff = require('./ffmpeg');
 const captions = require('./captions');
+const updater = require('./updater');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true, bypassCSP: true } },
@@ -124,6 +125,7 @@ function setupIpc() {
     return r.filePath;
   });
   captions.setup(ipcMain, () => win, tempDir);
+  updater.setup(ipcMain, () => win, () => { if (win) win.__forceClose = true; });
   ipcMain.handle('export:cancel', () => { ff.cancelExport(); return true; });
   ipcMain.handle('shell:showItem', (_e, file) => shell.showItemInFolder(file));
   ipcMain.handle('file:saveDataUrl', async (_e, dataUrl, defaultName) => {
