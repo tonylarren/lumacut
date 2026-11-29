@@ -1,0 +1,131 @@
+{
+  "name": "lumacut",
+  "productName": "LumaCut",
+  "version": "0.1.0",
+  "description": "LumaCut - a standalone desktop video editor with a multi-track timeline, color grading, text, transitions and FFmpeg export.",
+  "author": "LumaCut contributors",
+  "license": "MIT",
+  "main": "electron/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
+    "build": "vite build",
+    "start": "vite build && electron .",
+    "test": "node test/export.test.mjs",
+    "test:e2e": "vite build && node test/e2e.cjs",
+    "fetch-ffmpeg": "node scripts/fetch-ffmpeg.js",
+    "dist:win": "vite build && node scripts/fetch-ffmpeg.js win32 x64 && electron-builder --win --x64",
+    "dist:linux": "vite build && node scripts/fetch-ffmpeg.js linux x64 && electron-builder --linux --x64",
+    "dist:mac": "vite build && node scripts/fetch-ffmpeg.js darwin arm64 && electron-builder --mac --arm64"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.2.0",
+    "concurrently": "^10.0.7",
+    "cross-env": "^10.1.0",
+    "electron": "^38.8.6",
+    "electron-builder": "^26.18.0",
+    "vite": "^7.3.8",
+    "wait-on": "^9.5.1",
+    "ffmpeg-static": "^5.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zustand": "^5.1.0"
+  },
+  "build": {
+    "appId": "io.lumacut.app",
+    "productName": "LumaCut",
+    "copyright": "Copyright © 2026 LumaCut contributors",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "asar": true,
+    "fileAssociations": [
+      {
+        "ext": "lumacut",
+        "name": "LumaCut Project",
+        "description": "LumaCut video project",
+        "role": "Editor"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "vendor/ffmpeg/win32-x64",
+          "to": "ffmpeg",
+          "filter": [
+            "ffmpeg.exe",
+            "ffmpeg.LICENSE"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LumaCut",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-Portable.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "icon": "build/icon-512.png",
+      "extraResources": [
+        {
+          "from": "vendor/ffmpeg/linux-x64",
+          "to": "ffmpeg",
+          "filter": [
+            "ffmpeg",
+            "ffmpeg.LICENSE"
+          ]
+        }
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.video",
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "vendor/ffmpeg/darwin-${arch}",
+          "to": "ffmpeg",
+          "filter": [
+            "ffmpeg",
+            "ffmpeg.LICENSE"
+          ]
+        }
+      ]
+    }
+  }
+}

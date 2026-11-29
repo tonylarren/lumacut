@@ -1,0 +1,270 @@
+import { create } from 'zustand';
+import { newProject, createClip, uid, clipEnd, maxClipDuration, projectDuration, defaultColor, defaultText, defaultTransform } from './model.js';
+
+const api = () => window.lumacut;
+const clone = (o) => structuredClone(o);
+const HISTORY_LIMIT = 150;
+
+function overlaps(project, clip, trackId, start, duration, ignoreIds = []) {
+  return project.clips.some((c) => c.trackId === trackId && c.id !== clip.id && !ignoreIds.includes(c.id) && c.start < start + duration - 1e-6 && c.start + c.duration > start + 1e-6);
+}
+const trackTypeFor = (clip) => (clip.type === 'audio' ? 'audio' : 'video');
+
+/** Put clip on its track, or on another free track of the same type, or on a new track. */
+function resolvePlacement(project, clip, ignoreIds = []) {
+  if (!overlaps(project, clip, clip.trackId, clip.start, clip.duration, ignoreIds)) return;
+  const type = trackTypeFor(clip);
+  const free = project.tracks.find((t) => t.type === type && !t.locked && !overlaps(project, clip, t.id, clip.start, clip.duration, ignoreIds));
+  if (free) { clip.trackId = free.id; return; }
+  const t = makeTrack(project, type);
+  if (type === 'video') project.tracks.unshift(t); else project.tracks.push(t);
+  clip.trackId = t.id;
+}
+function makeTrack(project, type) {
+  const n = project.tracks.filter((t) => t.type === type).length + 1;
+  return { id: uid('trk'), type, name: (type === 'video' ? 'V' : 'A') + n, muted: false, hidden: false, locked: false };
+}
+
+export const useStore = create((set, get) => ({
+  project: newProject(),
+  projectPath: null,
+  dirty: false,
+  past: [], future: [],
+  selection: [],
+  playhead: 0,
+  playing: false,
+  zoom: 80, // px per second
+  snapping: true,
+  tool: 'select',
+  leftTab: 'media',
+  proxy: {}, // mediaId -> progress (0..1) while generating
+  importing: 0,
+  dialog: null, // 'export' | 'settings' | 'about'
+  toast: null,
+  clipboard: null,
+  dragBase: null,
+
+  // ---------- history ----------
+  commit(fn) {
+    const { project, past } = get();
+    const next = clone(project);
+    const res = fn(next);
+    if (res === false) return;
+    set({ project: next, past: [...past.slice(-HISTORY_LIMIT), project], future: [], dirty: true });
+  },
+  beginLive() { set({ dragBase: get().project }); },
+  live(fn) { const next = clone(get().project); fn(next); set({ project: next }); },
+  endLive(changed = true) {
+    const { dragBase, past } = get();
+    if (dragBase && changed && dragBase !== get().project) set({ past: [...past.slice(-HISTORY_LIMIT), dragBase], future: [], dirty: true });
+    set({ dragBase: null });
+  },
+  cancelLive() { const { dragBase } = get(); if (dragBase) set({ project: dragBase, dragBase: null }); },
+  undo() {
+    const { past, future, project } = get();
+    if (!past.length) return;
+    set({ project: past[past.length - 1], past: past.slice(0, -1), future: [project, ...future], dirty: true });
+    get().pruneSelection();
+  },
+  redo() {
+    const { past, future, project } = get();
+    if (!future.length) return;
+    set({ project: future[0], future: future.slice(1), past: [...past, project], dirty: true });
+    get().pruneSelection();
+  },
+  pruneSelection() { const ids = new Set(get().project.clips.map((c) => c.id)); set({ selection: get().selection.filter((id) => ids.has(id)) }); },
+
+  notify(msg, kind = 'info') { set({ toast: { msg, kind, id: Date.now() } }); setTimeout(() => { if (get().toast && Date.now() - get().toast.id > 3500) set({ toast: null }); }, 3800); },
+  setDialog(dialog) { set({ dialog }); },
+  setLeftTab(leftTab) { set({ leftTab }); },
+  setTool(tool) { set({ tool }); },
+  setZoom(zoom) { set({ zoom: Math.max(4, Math.min(800, zoom)) }); },
+  toggleSnapping() { set({ snapping: !get().snapping }); },
+  setPlayhead(t) { set({ playhead: Math.max(0, t) }); },
+  setPlaying(playing) { set({ playing }); },
+  select(ids, additive = false) {
+    const arr = Array.isArray(ids) ? ids : [ids];
+    set({ selection: additive ? Array.from(new Set([...get().selection, ...arr])) : arr });
+  },
+
+  // ---------- media ----------
+  async importFiles(paths) {
+    if (!paths || !paths.length) return;
+    set({ importing: get().importing + paths.length });
+    for (const p of paths) {
+      try {
+        if (get().project.media.some((m) => m.path === p)) { get().notify('Already imported: ' + p.split(/[\\/]/).pop()); continue; }
+        const info = await api().probe(p);
+        const media = { id: uid('med'), ...info };
+        get().commit((proj) => { proj.media.push(media); });
+        if (info.needsProxy) get().generateProxy(media.id);
+      } catch (e) {
+        get().notify(String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error');
+      } finally { set({ importing: get().importing - 1 }); }
+    }
+  },
+  async generateProxy(mediaId) {
+    const m = get().project.media.find((x) => x.id === mediaId);
+    if (!m) return;
+    set({ proxy: { ...get().proxy, [mediaId]: 0 } });
+    const off = api().onProxyProgress((file, p) => { if (file === m.path) set({ proxy: { ...get().proxy, [mediaId]: p } }); });
+    try {
+      const out = await api().makeProxy(m.path, m.duration);
+      // proxy path is not part of undo history
+      const update = (proj) => { const mm = proj.media.find((x) => x.id === mediaId); if (mm) mm.proxyPath = out; };
+      const next = clone(get().project); update(next);
+      set({ project: next, past: get().past.map((p) => { const c = clone(p); update(c); return c; }) });
+      get().notify('Optimized media ready: ' + m.name);
+    } catch (e) { get().notify('Could not create optimized media for ' + m.name, 'error'); }
+    finally { off(); const pr = { ...get().proxy }; delete pr[mediaId]; set({ proxy: pr }); }
+  },
+  removeMedia(mediaId) {
+    get().commit((p) => { p.media = p.media.filter((m) => m.id !== mediaId); p.clips = p.clips.filter((c) => c.mediaId !== mediaId); });
+    get().pruneSelection();
+  },
+
+  // ---------- clips ----------
+  addMediaToTimeline(mediaId, trackId, start) {
+    const { project } = get();
+    const media = project.media.find((m) => m.id === mediaId);
+    if (!media) return;
+    const type = media.kind === 'audio' ? 'audio' : 'video';
+    let track = project.tracks.find((t) => t.id === trackId);
+    if (!track || track.type !== type) {
+      const tracks = project.tracks.filter((t) => t.type === type);
+      track = type === 'video' ? tracks[tracks.length - 1] : tracks[0];
+    }
+    let s = start;
+    if (s === undefined) { // append to end of that track
+      s = project.clips.filter((c) => c.trackId === (track && track.id)).reduce((m, c) => Math.max(m, clipEnd(c)), 0);
+    }
+    let newId;
+    get().commit((p) => {
+      let tid = track && track.id;
+      if (!tid) { const t = makeTrack(p, type); p.tracks.push(t); tid = t.id; }
+      const clip = createClip(media, tid, Math.max(0, s), p);
+      resolvePlacement(p, clip);
+      p.clips.push(clip); newId = clip.id;
+    });
+    set({ selection: [newId] });
+  },
+  addText(preset) {
+    const { playhead } = get();
+    let newId;
+    get().commit((p) => {
+      const tracks = p.tracks.filter((t) => t.type === 'video');
+      const clip = createClip(null, tracks[0].id, playhead, p);
+      clip.text = { ...defaultText(), ...(preset?.text || {}) };
+      clip.transform = { ...defaultTransform(), ...(preset?.transform || {}) };
+      clip.name = 'Text: ' + clip.text.content.split('\n')[0].slice(0, 24);
+      resolvePlacement(p, clip);
+      p.clips.push(clip); newId = clip.id;
+    });
+    set({ selection: [newId] });
+  },
+  updateClip(id, fn) { get().commit((p) => { const c = p.clips.find((x) => x.id === id); if (!c) return false; fn(c, p); }); },
+  updateClipLive(id, fn) { get().live((p) => { const c = p.clips.find((x) => x.id === id); if (c) fn(c, p); }); },
+  applyToSelection(fn) {
+    const sel = get().selection;
+    if (!sel.length) { get().notify('Select a clip on the timeline first'); return false; }
+    get().commit((p) => { p.clips.filter((c) => sel.includes(c.id)).forEach((c) => fn(c, p)); });
+    return true;
+  },
+  deleteSelection(ripple = false) {
+    const sel = get().selection;
+    if (!sel.length) return;
+    get().commit((p) => {
+      const removed = p.clips.filter((c) => sel.includes(c.id));
+      p.clips = p.clips.filter((c) => !sel.includes(c.id));
+      if (ripple) {
+        for (const r of removed) {
+          p.clips.forEach((c) => { if (c.trackId === r.trackId && c.start >= r.start + r.duration - 1e-6) c.start = Math.max(0, c.start - r.duration); });
+        }
+      }
+    });
+    set({ selection: [] });
+  },
+  splitAt(time, ids) {
+    const { project, selection } = get();
+    let targets = (ids || selection).length ? project.clips.filter((c) => (ids || selection).includes(c.id)) : project.clips;
+    targets = targets.filter((c) => time > c.start + 0.02 && time < clipEnd(c) - 0.02 && !project.tracks.find((t) => t.id === c.trackId)?.locked);
+    if (!targets.length) return;
+    const newIds = [];
+    get().commit((p) => {
+      for (const t of targets) {
+        const c = p.clips.find((x) => x.id === t.id);
+        const local = time - c.start;
+        const right = clone(c);
+        right.id = uid('clip');
+        right.start = time; right.duration = c.duration - local; right.in = c.in + local * c.speed;
+        right.transitionIn = null; right.fadeIn = 0;
+        c.duration = local; c.transitionOut = null; c.fadeOut = 0;
+        p.clips.push(right); newIds.push(right.id);
+      }
+    });
+    set({ selection: newIds.slice(0, 1) });
+  },
+  duplicateSelection() {
+    const sel = get().selection; if (!sel.length) return;
+    const ids = [];
+    get().commit((p) => {
+      for (const c of p.clips.filter((x) => sel.includes(x.id))) {
+        const d = clone(c); d.id = uid('clip'); d.start = clipEnd(c);
+        resolvePlacement(p, d); p.clips.push(d); ids.push(d.id);
+      }
+    });
+    set({ selection: ids });
+  },
+  copySelection() { const sel = get().selection; set({ clipboard: get().project.clips.filter((c) => sel.includes(c.id)).map(clone) }); },
+  paste() {
+    const cb = get().clipboard; if (!cb || !cb.length) return;
+    const t0 = Math.min(...cb.map((c) => c.start)); const ph = get().playhead; const ids = [];
+    get().commit((p) => {
+      for (const c of cb) {
+        const d = clone(c); d.id = uid('clip'); d.start = ph + (c.start - t0);
+        if (!p.tracks.find((t) => t.id === d.trackId)) d.trackId = p.tracks.find((t) => t.type === trackTypeFor(d)).id;
+        resolvePlacement(p, d); p.clips.push(d); ids.push(d.id);
+      }
+    });
+    set({ selection: ids });
+  },
+  /** finalize a drag-move: resolve overlaps by moving clips to free tracks */
+  resolveAfterMove(ids) {
+    get().live((p) => { for (const id of ids) { const c = p.clips.find((x) => x.id === id); if (c) resolvePlacement(p, c, ids.filter((x) => x !== id && false)); } });
+  },
+  resetColor() { get().applyToSelection((c) => { c.color = defaultColor(); }); },
+
+  // ---------- tracks ----------
+  addTrack(type) { get().commit((p) => { const t = makeTrack(p, type); if (type === 'video') p.tracks.unshift(t); else p.tracks.push(t); }); },
+  removeTrack(id) {
+    const p0 = get().project; const t = p0.tracks.find((x) => x.id === id);
+    if (!t || p0.tracks.filter((x) => x.type === t.type).length <= 1) { get().notify('A project needs at least one track of each type'); return; }
+    get().commit((p) => { p.tracks = p.tracks.filter((x) => x.id !== id); p.clips = p.clips.filter((c) => c.trackId !== id); });
+    get().pruneSelection();
+  },
+  toggleTrack(id, key) { get().commit((p) => { const t = p.tracks.find((x) => x.id === id); t[key] = !t[key]; }); },
+
+  // ---------- project ----------
+  setProjectSettings(patch) { get().commit((p) => { Object.assign(p, patch); }); },
+  newProject() { set({ project: newProject(), projectPath: null, dirty: false, past: [], future: [], selection: [], playhead: 0 }); },
+  loadProject(json, path) {
+    const p = JSON.parse(json);
+    if (!p || !Array.isArray(p.clips) || !Array.isArray(p.tracks)) throw new Error('Not a LumaCut project');
+    set({ project: p, projectPath: path, dirty: false, past: [], future: [], selection: [], playhead: 0 });
+  },
+  async saveProject(saveAs = false) {
+    const { project, projectPath } = get();
+    const file = await api().saveProject(JSON.stringify(project, null, 1), projectPath, saveAs);
+    if (file) {
+      const name = file.split(/[\\/]/).pop().replace(/\.lumacut$/i, '');
+      set({ projectPath: file, dirty: false, project: { ...get().project, name } });
+      get().notify('Project saved');
+      return true;
+    }
+    return false;
+  },
+  duration() { return projectDuration(get().project); },
+  maxDur(clip) { return maxClipDuration(clip, get().project.media.find((m) => m.id === clip.mediaId)); },
+}));
+
+export const mediaUrl = (p) => 'media://local/' + encodeURIComponent(p);

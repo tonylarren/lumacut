@@ -1,0 +1,33 @@
+import React from 'react';
+import { useStore } from '../lib/store.js';
+import { IconButton, Icon } from './ui.jsx';
+import { confirmDiscard, openProjectFlow, importFlow } from '../lib/actions.js';
+
+export default function TopBar() {
+  const s = useStore();
+  return (
+    <header className="topbar">
+      <div className="brand"><span className="logo"><Icon name="film" size={18} /></span>LumaCut</div>
+      <div className="tb-group">
+        <IconButton icon="new" title="New project (Ctrl+N)" onClick={async () => { if (await confirmDiscard()) s.newProject(); }} />
+        <IconButton icon="open" title="Open project (Ctrl+O)" onClick={openProjectFlow} />
+        <IconButton icon="save" title="Save project (Ctrl+S)" onClick={() => s.saveProject(false)} />
+        <span className="sep" />
+        <IconButton icon="import" title="Import media (Ctrl+I)" label="Import" onClick={importFlow} />
+        <span className="sep" />
+        <IconButton icon="undo" title="Undo (Ctrl+Z)" onClick={s.undo} disabled={!s.past.length} />
+        <IconButton icon="redo" title="Redo (Ctrl+Y)" onClick={s.redo} disabled={!s.future.length} />
+      </div>
+      <div className="title">
+        <input className="proj-name" value={s.project.name} onChange={(e) => s.setProjectSettings({ name: e.target.value })} aria-label="Project name" />
+        {s.dirty && <span className="dirty" title="Unsaved changes">●</span>}
+        <span className="proj-meta">{s.project.width}×{s.project.height} · {s.project.fps} fps</span>
+      </div>
+      <div className="tb-group right">
+        {s.importing > 0 && <span className="busy">Importing {s.importing}…</span>}
+        <IconButton icon="gear" title="Project settings" onClick={() => s.setDialog('settings')} />
+        <button className="btn primary" onClick={() => s.setDialog('export')}><Icon name="export" /> Export</button>
+      </div>
+    </header>
+  );
+}

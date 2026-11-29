@@ -1,0 +1,25 @@
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+contextBridge.exposeInMainWorld('lumacut', {
+  openMediaDialog: () => ipcRenderer.invoke('dialog:openMedia'),
+  probe: (file) => ipcRenderer.invoke('media:probe', file),
+  makeProxy: (file, duration) => ipcRenderer.invoke('media:proxy', file, duration),
+  fileExists: (file) => ipcRenderer.invoke('media:exists', file),
+  onProxyProgress: (cb) => { const h = (_e, f, p) => cb(f, p); ipcRenderer.on('media:proxy-progress', h); return () => ipcRenderer.off('media:proxy-progress', h); },
+  saveProject: (json, currentPath, saveAs) => ipcRenderer.invoke('project:save', json, currentPath, saveAs),
+  openProject: () => ipcRenderer.invoke('project:open'),
+  autosave: (json) => ipcRenderer.invoke('project:autosave', json),
+  loadAutosave: () => ipcRenderer.invoke('project:loadAutosave'),
+  chooseExportFile: (name, ext) => ipcRenderer.invoke('export:chooseFile', name, ext),
+  writeTemp: (files) => ipcRenderer.invoke('export:writeTemp', files),
+  runExport: (args, duration) => ipcRenderer.invoke('export:run', args, duration),
+  cancelExport: () => ipcRenderer.invoke('export:cancel'),
+  onExportProgress: (cb) => { const h = (_e, p) => cb(p); ipcRenderer.on('export:progress', h); return () => ipcRenderer.off('export:progress', h); },
+  showItem: (file) => ipcRenderer.invoke('shell:showItem', file),
+  saveDataUrl: (dataUrl, name) => ipcRenderer.invoke('file:saveDataUrl', dataUrl, name),
+  onOpenFile: (cb) => ipcRenderer.on('app:open-file', (_e, f) => cb(f)),
+  onBeforeClose: (cb) => ipcRenderer.on('app:before-close', cb),
+  confirmClose: () => ipcRenderer.invoke('app:confirmClose'),
+  info: () => ipcRenderer.invoke('app:info'),
+  pathForFile: (file) => (webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : file.path),
+});

@@ -1,0 +1,137 @@
+// FFmpeg helpers that run in the Electron main process.
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+
+function ffmpegPath() {
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  if (process.env.LUMACUT_FFMPEG) return process.env.LUMACUT_FFMPEG;
+  // Packaged app: ffmpeg is shipped in resources/ffmpeg/
+  if (process.resourcesPath) {
+    const bundled = path.join(process.resourcesPath, 'ffmpeg', exe);
+    if (fs.existsSync(bundled)) return bundled;
+  }
+  try {
+    const p = require('ffmpeg-static');
+    if (p && fs.existsSync(p)) return p.replace('app.asar', 'app.asar.unpacked');
+  } catch (_) { /* ignore */ }
+  return 'ffmpeg';
+}
+
+function run(args, { onStderr, onStdout } = {}) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+    let stderr = '';
+    proc.stderr.on('data', (d) => { const s = d.toString(); stderr += s; if (stderr.length > 200000) stderr = stderr.slice(-100000); onStderr && onStderr(s); });
+    proc.stdout.on('data', (d) => onStdout && onStdout(d.toString()));
+    proc.on('error', reject);
+    proc.on('close', (code) => resolve({ code, stderr, proc }));
+  });
+}
+
+function parseTime(str) {
+  const m = /(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(str);
+  if (!m) return 0;
+  return (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]);
+}
+
+const IMAGE_EXT = ['.png', '.jpg', '.jpeg', '.bmp', '.webp', '.gif', '.tif', '.tiff'];
+const AUDIO_EXT = ['.mp3', '.wav', '.aac', '.m4a', '.flac', '.ogg', '.opus', '.wma'];
+const BROWSER_VIDEO_CODECS = ['h264', 'vp8', 'vp9', 'av1', 'theora'];
+
+/** Probe a media file using `ffmpeg -i` (avoids shipping ffprobe). */
+async function probe(file) {
+  const { stderr } = await run(['-hide_banner', '-i', file]);
+  const ext = path.extname(file).toLowerCase();
+  const info = { path: file, name: path.basename(file), duration: 0, width: 0, height: 0, fps: 30, hasVideo: false, hasAudio: false, videoCodec: null, audioCodec: null, kind: 'video' };
+  const dur = /Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/.exec(stderr);
+  if (dur) info.duration = parseTime(dur[1]);
+  const vline = /Stream #\S+.*?Video:\s*([^\n]+)/.exec(stderr);
+  if (vline) {
+    const line = vline[1];
+    info.videoCodec = line.split(/[\s,(]/)[0];
+    const wh = /,\s*(\d{2,5})x(\d{2,5})/.exec(line);
+    if (wh) { info.width = +wh[1]; info.height = +wh[2]; }
+    const fps = /([\d.]+)\s*fps/.exec(line) || /([\d.]+)\s*tbr/.exec(line);
+    if (fps) info.fps = parseFloat(fps[1]);
+    // attached pictures (album art) are not real video
+    info.hasVideo = !/attached pic/.test(line);
+    const rot = /rotate\s*:\s*(-?\d+)/.exec(stderr) || /rotation of (-?[\d.]+)/.exec(stderr);
+    if (rot && Math.abs(Math.round(+rot[1])) % 180 === 90) { const t = info.width; info.width = info.height; info.height = t; }
+  }
+  const aline = /Stream #\S+.*?Audio:\s*([^\n]+)/.exec(stderr);
+  if (aline) { info.hasAudio = true; info.audioCodec = aline[1].split(/[\s,(]/)[0]; }
+  if (IMAGE_EXT.includes(ext) || (info.hasVideo && info.duration <= 0.05 && !info.hasAudio)) { info.kind = 'image'; info.duration = 0; info.hasAudio = false; }
+  else if (!info.hasVideo && info.hasAudio) info.kind = 'audio';
+  else if (AUDIO_EXT.includes(ext)) info.kind = 'audio';
+  if (!info.hasVideo && !info.hasAudio && info.kind !== 'image') throw new Error('Unsupported or unreadable media: ' + path.basename(file));
+  info.needsProxy = info.kind === 'video' && !BROWSER_VIDEO_CODECS.includes(info.videoCodec);
+  return info;
+}
+
+function hashFile(file) {
+  let st = { size: 0, mtimeMs: 0 };
+  try { st = fs.statSync(file); } catch (_) {}
+  return crypto.createHash('md5').update(file + '|' + st.size + '|' + st.mtimeMs).digest('hex').slice(0, 16);
+}
+
+async function thumbnail(file, cacheDir, kind, duration) {
+  const out = path.join(cacheDir, 'thumb_' + hashFile(file) + '.jpg');
+  if (fs.existsSync(out)) return out;
+  const ss = kind === 'video' ? Math.min(1, (duration || 0) / 3) : 0;
+  const args = ['-hide_banner', '-y'];
+  if (kind === 'video') args.push('-ss', String(ss));
+  args.push('-i', file, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '4', out);
+  await run(args);
+  return fs.existsSync(out) ? out : null;
+}
+
+async function waveform(file, cacheDir) {
+  const out = path.join(cacheDir, 'wave_' + hashFile(file) + '.png');
+  if (fs.existsSync(out)) return out;
+  await run(['-hide_banner', '-y', '-i', file, '-filter_complex', 'aformat=channel_layouts=mono,showwavespic=s=1200x80:colors=#5ee3a1', '-frames:v', '1', out]);
+  return fs.existsSync(out) ? out : null;
+}
+
+/** Create a browser-playable H.264 proxy (like "optimized media" in pro NLEs). */
+async function proxy(file, cacheDir, onProgress, duration) {
+  const out = path.join(cacheDir, 'proxy_' + hashFile(file) + '.mp4');
+  if (fs.existsSync(out)) return out;
+  const tmp = out + '.part.mp4';
+  const { code } = await run(['-hide_banner', '-y', '-i', file, '-vf', "scale='min(1280,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', tmp], {
+    onStderr: (s) => { const m = /time=(\d+:\d+:\d+(?:\.\d+)?)/.exec(s); if (m && duration) onProgress && onProgress(Math.min(1, parseTime(m[1]) / duration)); },
+  });
+  if (code !== 0) throw new Error('Proxy generation failed');
+  fs.renameSync(tmp, out);
+  return out;
+}
+
+let currentExport = null;
+function exportVideo(args, duration, onProgress) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath(), ['-hide_banner', '-y', '-progress', 'pipe:1', '-nostats', ...args], { windowsHide: true });
+    currentExport = proc;
+    let log = '';
+    let buf = '';
+    proc.stdout.on('data', (d) => {
+      buf += d.toString();
+      const lines = buf.split(/\r?\n/); buf = lines.pop();
+      for (const l of lines) {
+        const m = /^out_time_(?:us|ms)=(\d+)/.exec(l);
+        if (m && duration > 0) onProgress(Math.min(1, (+m[1] / 1e6) / duration));
+      }
+    });
+    proc.stderr.on('data', (d) => { log += d.toString(); if (log.length > 400000) log = log.slice(-200000); });
+    proc.on('error', (e) => { currentExport = null; reject(e); });
+    proc.on('close', (code, signal) => {
+      currentExport = null;
+      if (code === 0) resolve({ ok: true });
+      else if (signal || code === 255) resolve({ ok: false, cancelled: true, log: log.slice(-4000) });
+      else resolve({ ok: false, log: log.slice(-6000) });
+    });
+  });
+}
+function cancelExport() { if (currentExport) { try { currentExport.stdin.write('q'); } catch (_) {} const p = currentExport; setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} }, 1500); } }
+
+module.exports = { ffmpegPath, run, probe, thumbnail, waveform, proxy, exportVideo, cancelExport, parseTime };
