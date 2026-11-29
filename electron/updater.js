@@ -59,19 +59,19 @@ class Updater {
     autoUpdater.on('update-not-available', () => this.set({ status: 'none', checkedAt: Date.now() }));
     autoUpdater.on('download-progress', (p) => this.set({ status: 'downloading', progress: p.percent / 100, bytes: p.transferred, total: p.total }));
     autoUpdater.on('update-downloaded', (info) => this.set({ status: 'ready', version: info.version, progress: 1 }));
-    autoUpdater.on('error', (e) => this.set({ status: 'error', error: friendly(e) }));
+    autoUpdater.on('error', (e) => { if (noRelease(e)) this.set({ status: 'none', checkedAt: Date.now(), note: 'No update has been published yet.' }); else this.set({ status: 'error', error: friendly(e) }); });
   }
 
   async check() {
     const m = this.state.mode;
     if (m === 'dev') return this.set({ status: 'error', error: 'Updates are available in the installed or portable app, not in development builds.' });
     if (m === 'unsupported') return this.set({ status: 'error', error: 'Automatic updates are not supported on this platform build.' });
-    if (m === 'installer') { try { await this.au.checkForUpdates(); } catch (e) { this.set({ status: 'error', error: friendly(e) }); } return this.state; }
+    if (m === 'installer') { try { await this.au.checkForUpdates(); } catch (e) { if (noRelease(e)) this.set({ status: 'none', checkedAt: Date.now(), note: 'No update has been published yet.' }); else this.set({ status: 'error', error: friendly(e) }); } return this.state; }
     // portable
     this.set({ status: 'checking', error: null });
     try {
       const res = await net.fetch(`${API}/repos/${SOURCE.owner}/${SOURCE.repo}/releases/latest`, { headers: { 'User-Agent': 'LumaCut-Updater', Accept: 'application/vnd.github+json' } });
-      if (res.status === 404) throw new Error('No published release found (the release repository may be private).');
+      if (res.status === 404) return this.set({ status: 'none', checkedAt: Date.now(), note: 'No update has been published yet.' });
       if (!res.ok) throw new Error(`Update server answered HTTP ${res.status}`);
       const rel = await res.json();
       const version = String(rel.tag_name || '').replace(/^v/, '');
@@ -146,6 +146,8 @@ class Updater {
   }
 }
 
+/** "No published versions" / no release yet: not an error, the user is simply on the newest build. */
+const noRelease = (e) => /No published versions|Unable to find latest version|latest\.yml.*404|HttpError: 404/i.test(String((e && e.message) || e));
 function canWrite(dir) { try { fs.accessSync(dir, fs.constants.W_OK); return true; } catch { return false; } }
 function notesText(n) { if (!n) return ''; if (Array.isArray(n)) return n.map((x) => x.note || '').join('\n\n'); return String(n); }
 function friendly(e) {

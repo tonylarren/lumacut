@@ -68,7 +68,7 @@ function UpdateButton({ u, busy }) {
 function UpdateStatus({ u }) {
   switch (u.status) {
     case 'checking': return <div className="update-msg">Looking for a newer version…</div>;
-    case 'none': return <div className="update-msg ok">✓ You're up to date.</div>;
+    case 'none': return <div className="update-msg ok">✓ You're up to date.{u.note ? <span className="hint"> {u.note}</span> : null}</div>;
     case 'available': return <div className="update-msg"><b>Version {u.version} is available.</b>{u.notes && <pre className="update-notes">{u.notes}</pre>}</div>;
     case 'downloading': return <div className="update-msg">Downloading {u.version}… {Math.round((u.progress || 0) * 100)}%{u.total ? ` · ${fmtMB(u.bytes)} of ${fmtMB(u.total)}` : ''}<div className="progress"><div style={{ width: ((u.progress || 0) * 100).toFixed(1) + '%' }} /></div></div>;
     case 'ready': return <div className="update-msg ok">✓ Version {u.version} is downloaded and verified. Restart LumaCut to finish updating.</div>;
