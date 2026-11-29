@@ -44,6 +44,14 @@ Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push
 - 12 one-click looks (CapCut-style filters): Vivid, Warm, Cool, B&W, Noir, Vintage, Cinematic, Faded, Teal & Orange, Moody, Dreamy…
 - What you see is what you export. The whole grade is baked into one 33³ 3D LUT, applied by a WebGL shader in the preview and by FFmpeg `lut3d` in the render. The automated tests check they match within about 2/255.
 
+**HDR**
+- HDR footage import: PQ (HDR10, and the base layer of Dolby Vision), HLG (iPhone, Sony, Canon, DJI, Panasonic…) and 10-bit files are detected automatically. Peak brightness is read from the mastering metadata or MaxCLL.
+- In SDR projects, HDR clips are tone mapped automatically. The curve is exact below 70% of reference white, has a smooth highlight roll-off up to the source peak, and maps BT.2020 colours into BT.709 with a soft gamut map. Per clip, you can override the input colour space and the source peak.
+- HDR timelines: HDR10 (Rec.2100 PQ) or HLG, at a 600–4000 nit mastering peak. Clips are processed at 16 bits and composited in 10-bit 4:4:4. SDR clips, images and titles are placed at the 203-nit reference white (ITU-R BT.2408).
+- HDR export: HEVC Main 10 (MP4/MOV) with HDR10 metadata (mastering display, MaxCLL/MaxFALL), HLG, or VP9 Profile 2 WebM. One-click SDR versions of an HDR timeline use the same tone mapping as the viewer.
+- HDR scopes: waveform and parade marked in nits (PQ) or signal % (HLG). The viewer shows an accurate SDR rendition of the HDR timeline.
+- Preview matches export: HDR clips get "code-value" proxies, so the preview runs exactly the same 65³ tetrahedral transform as FFmpeg. The tests check this within 1 level.
+
 **Chroma key and masks**
 - Green/blue-screen keying with an eyedropper, similarity, smoothness and spill suppression. The preview shader reimplements FFmpeg's `chromakey` and `despill` math, so the key looks the same in the export.
 - Shape masks (rectangle with rounded corners, or ellipse) with position, size, rotation, feather and invert.
@@ -114,6 +122,7 @@ src/lib/         pure logic shared by preview and export
   expr.js        expression trees: evaluated in JS for preview, printed as FFmpeg expressions for export
   animation.js   keyframes + transitions → animated values; audio fades
   color.js       grade pipeline (matrix, contrast, wheels, curves, .cube LUT) baked to one 3D LUT
+  hdr.js         PQ/HLG transfer functions, BT.709/2020 gamut, tone mapping, input/display transforms
   fx.js          WebGL2 shader: chroma key + despill + 3D LUT (mirrors FFmpeg's filters)
   mask.js        shape masks (shared canvas renderer)
   text.js        text renderer (canvas; rasterized to PNG for export)
@@ -128,11 +137,14 @@ test/            export.test.mjs (renders projects using every feature and check
 
 ![Auto-captions](docs/captions.png)
 
+![HDR timeline with nits waveform](docs/hdr.png)
+
 ## Roadmap
 
 Ideas for future versions:
 - Keyframeable color and effect parameters, Bézier keyframe curves
 - Node-based color correction, qualifiers and power windows (tracked masks)
+- True HDR monitoring on HDR displays (the viewer currently shows a tone-mapped SDR rendition)
 - Stabilization, speed ramps and optical-flow slow motion
 - Audio denoise, EQ and compressor per track; loudness normalization on export
 - Linked audio/video clips, markers and compound clips

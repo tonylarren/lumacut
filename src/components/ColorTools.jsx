@@ -86,7 +86,7 @@ export function CurveEditor({ curves, onBegin, onLive, onCommit }) {
 }
 
 /** Video scopes computed from the viewer canvas. */
-export function Scopes({ sourceCanvas }) {
+export function Scopes({ sourceCanvas, space = 'sdr' }) {
   const [type, setType] = useState('waveform');
   const ref = useRef(null);
   useEffect(() => {
@@ -100,11 +100,11 @@ export function Scopes({ sourceCanvas }) {
       if (!src || !out || !src.width) return;
       sctx.drawImage(src, 0, 0, 256, 144);
       const d = sctx.getImageData(0, 0, 256, 144).data;
-      drawScope(out, d, 256, 144, type);
+      drawScope(out, d, 256, 144, type, space);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [type, sourceCanvas]);
+  }, [type, sourceCanvas, space]);
   return (
     <div className="scopes">
       <div className="seg small">{[['waveform', 'Waveform'], ['parade', 'Parade'], ['vector', 'Vectorscope'], ['histogram', 'Histogram']].map(([k, n]) => <button key={k} className={type === k ? 'active' : ''} onClick={() => setType(k)}>{n}</button>)}</div>
@@ -113,7 +113,8 @@ export function Scopes({ sourceCanvas }) {
   );
 }
 
-function drawScope(canvas, d, w, h, type) {
+const PQ = (n) => { const m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875; const y = Math.pow(n / 10000, m1); return Math.pow((c1 + c2 * y) / (1 + c3 * y), m2); };
+function drawScope(canvas, d, w, h, type, space = 'sdr') {
   const W = canvas.width, H = canvas.height, ctx = canvas.getContext('2d');
   const img = ctx.createImageData(W, H), o = img.data;
   const acc = new Float32Array(W * H * 3);
@@ -155,7 +156,11 @@ function drawScope(canvas, d, w, h, type) {
   // graticule
   ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.fillStyle = 'rgba(255,255,255,.35)'; ctx.font = '9px Consolas, monospace'; ctx.lineWidth = 1;
   if (type === 'waveform' || type === 'parade') {
-    for (const v of [0, 25, 50, 75, 100]) { const y = H - 1 - (v / 100) * (H - 1); ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); ctx.stroke(); ctx.fillText(String(v), 2, Math.max(9, y - 2)); }
+    const lines = space === 'pq' ? [[0, '0'], [PQ(1), '1'], [PQ(10), '10'], [PQ(100), '100'], [PQ(203), '203'], [PQ(1000), '1000'], [PQ(4000), '4000 nits']].map(([v, l]) => [v * 100, l])
+      : space === 'hlg' ? [[0, '0'], [25, '25'], [50, '50'], [75, '75 ref'], [100, '100%']].map(([v, l]) => [v, l])
+      : [0, 25, 50, 75, 100].map((v) => [v, String(v)]);
+    for (const [v, label] of lines) { const y = H - 1 - (v / 100) * (H - 1); ctx.strokeStyle = label.startsWith('203') || label.startsWith('75') ? 'rgba(255,200,80,.35)' : 'rgba(255,255,255,.12)'; ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); ctx.stroke(); ctx.fillText(label, 2, Math.max(9, y - 2)); }
+    ctx.strokeStyle = 'rgba(255,255,255,.12)';
     if (type === 'parade') for (const k of [1, 2]) { ctx.beginPath(); ctx.moveTo((W / 3) * k, 0); ctx.lineTo((W / 3) * k, H); ctx.stroke(); }
   } else if (type === 'vector') {
     const cx = W / 2, cy = H / 2, rad = Math.min(W, H) / 2 - 6;

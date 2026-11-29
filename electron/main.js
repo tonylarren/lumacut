@@ -73,7 +73,7 @@ function setupIpc() {
     if (info.hasAudio) { try { info.wave = await ff.waveform(file, cacheDir()); } catch (_) { info.wave = null; } }
     return info;
   });
-  ipcMain.handle('media:proxy', async (e, file, duration) => ff.proxy(file, cacheDir(), (p) => e.sender.send('media:proxy-progress', file, p), duration));
+  ipcMain.handle('media:proxy', async (e, file, duration, hdr) => ff.proxy(file, cacheDir(), (p) => e.sender.send('media:proxy-progress', file, p), duration, hdr));
   ipcMain.handle('media:exists', (_e, file) => fs.existsSync(file));
 
   ipcMain.handle('project:save', async (_e, json, currentPath, saveAs) => {

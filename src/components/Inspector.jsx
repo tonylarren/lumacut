@@ -175,6 +175,8 @@ export default function Inspector() {
 
 function ColorSection({ clip, bind, set, begin }) {
   const [tab, setTab] = useState('basic');
+  const media = useStore((s) => s.project.media.find((m) => m.id === clip.mediaId));
+  const work = useStore((s) => s.project.colorSpace || 'sdr');
   const st = useStore.getState();
   const color = { ...defaultColor(), ...clip.color };
   const live = (key) => (v) => { begin(); st.updateClipLive(clip.id, (c) => { c.color = { ...defaultColor(), ...c.color, [key]: v }; }); };
@@ -188,6 +190,14 @@ function ColorSection({ clip, bind, set, begin }) {
   return (
     <Section title={'Color' + (isIdentityColor(clip.color) && !(clip.color?.blur > 0) ? '' : ' •')} right={<IconButton icon="reset" title="Reset all color" onClick={() => set((c) => { c.color = defaultColor(); })} />}>
       <div className="seg small tabs4">{[['basic', 'Basic'], ['wheels', 'Wheels'], ['curves', 'Curves'], ['lut', 'LUT']].map(([k, n]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{n}</button>)}</div>
+      {clip.type === 'video' && <Field label="Input">
+        <select value={color.input || 'auto'} onChange={(e) => set((c) => { c.color = { ...defaultColor(), ...c.color, input: e.target.value }; })} title="Color space of the source footage">
+          <option value="auto">Auto · {media?.hdr === 'pq' ? 'HDR PQ' : media?.hdr === 'hlg' ? 'HDR HLG' : 'Rec.709 SDR'} (detected)</option>
+          <option value="sdr">Rec.709 SDR</option><option value="pq">HDR · PQ (HDR10)</option><option value="hlg">HDR · HLG</option>
+        </select></Field>}
+      {clip.type === 'video' && ((color.input && color.input !== 'auto') ? color.input : media?.hdr || 'sdr') !== 'sdr' && work === 'sdr' &&
+        <Slider label="Source peak" min={200} max={4000} step={50} digits={0} unit=" nits" value={color.sourcePeak || media?.hdrPeak || 1000} def={media?.hdrPeak || 1000}
+          onBegin={begin} onLive={(v) => { begin(); useStore.getState().updateClipLive(clip.id, (c) => { c.color = { ...defaultColor(), ...c.color, sourcePeak: v }; }); }} onCommit={commit} />}
       {tab === 'basic' && <>
         <Slider label="Exposure" min={0} max={2} {...bind(['color', 'brightness'], 1)} />
         <Slider label="Contrast" min={0} max={2} {...bind(['color', 'contrast'], 1)} />

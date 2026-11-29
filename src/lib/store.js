@@ -122,7 +122,7 @@ export const useStore = create((set, get) => ({
     set({ proxy: { ...get().proxy, [mediaId]: 0 } });
     const off = api().onProxyProgress((file, p) => { if (file === m.path) set({ proxy: { ...get().proxy, [mediaId]: p } }); });
     try {
-      const out = await api().makeProxy(m.path, m.duration);
+      const out = await api().makeProxy(m.path, m.duration, m.hdr || null);
       // proxy path is not part of undo history
       const update = (proj) => { const mm = proj.media.find((x) => x.id === mediaId); if (mm) mm.proxyPath = out; };
       const next = clone(get().project); update(next);

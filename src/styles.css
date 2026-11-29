@@ -310,3 +310,8 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 @keyframes tris { 0%,20% { clip-path: circle(0% at 50% 50%) } 60%,100% { clip-path: circle(75% at 50% 50%) } }
 .tabs { overflow-y: auto; }
 .tab { padding: 7px 2px; }
+
+/* ---------- HDR ---------- */
+.hdr-badge { position: absolute; top: 10px; right: 12px; background: linear-gradient(90deg, rgba(255,170,40,.9), rgba(255,90,140,.9)); color: #111; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 5px; z-index: 2; letter-spacing: .3px; }
+.hdr-chip { font-size: 10.5px; font-weight: 800; padding: 1px 7px; border-radius: 4px; background: linear-gradient(90deg, #ffb02e, #ff5f8f); color: #111; }
+.hdr-tag { position: absolute; left: 4px; bottom: 4px; font-size: 9.5px; font-weight: 800; padding: 1px 5px; border-radius: 3px; background: linear-gradient(90deg, #ffb02e, #ff5f8f); color: #111; }

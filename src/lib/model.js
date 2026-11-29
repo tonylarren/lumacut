@@ -32,6 +32,8 @@ export function newProject() {
     clips: [],
     markers: [],
     masterVolume: 1,
+    colorSpace: 'sdr', // 'sdr' | 'pq' (HDR10) | 'hlg'
+    hdrPeak: 1000,      // HDR mastering peak (nits)
   };
 }
 // NOTE: tracks are ordered top -> bottom as displayed. For video, the LAST video track

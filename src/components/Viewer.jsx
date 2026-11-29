@@ -90,8 +90,7 @@ export default function Viewer() {
     const pt = toProject(ev);
     if (st.pickMode) { // chroma-key eyedropper: sample the frame with that clip's key turned off
       const e = engineRef.current; const cid = st.pickMode.clipId;
-      const proj = { ...st.project, clips: st.project.clips.map((c) => (c.id === cid && c.key ? { ...c, key: { ...c.key, enabled: false } } : c)) };
-      e.draw(proj, st.playhead, [], false);
+      e.draw(st.project, st.playhead, [], false, { rawClipId: cid }); // source signal: no key/grade/HDR transform
       const color = e.pick(pt.x, pt.y);
       useStore.setState({ pickMode: null });
       st.updateClip(cid, (c) => { c.key = { enabled: true, color: '#00b140', similarity: 0.12, blend: 0.08, spill: 0.6, ...(c.key || {}), color, enabled: true }; });
@@ -145,15 +144,17 @@ export default function Viewer() {
 
   const pickMode = useStore((s) => s.pickMode);
   const showScopes = useStore((s) => s.showScopes);
-  const getCanvas = useCallback(() => canvasRef.current, []);
+  const getCanvas = useCallback(() => (engineRef.current ? engineRef.current.scopeSource() : canvasRef.current), []);
+  const space = project.colorSpace || 'sdr';
   return (
     <section className="viewer">
       <div className="viewer-row">
         <div className="viewer-stage" ref={wrapRef}>
           <canvas ref={canvasRef} className={pickMode ? 'picking' : ''} style={{ width: size.w, height: size.h }} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onWheel={onWheel} />
+          {space !== 'sdr' && <div className="hdr-badge" title="The timeline is HDR. The viewer shows it tone-mapped for this SDR display, exactly like the SDR export; HDR exports keep the full range.">{space === 'pq' ? 'HDR10 · PQ' : 'HLG'} · {project.hdrPeak || 1000} nits · SDR preview</div>}
           {pickMode && <div className="pick-hint">Click the key color · <button className="chip" onClick={() => useStore.setState({ pickMode: null })}>Cancel</button></div>}
         </div>
-        {showScopes && <Scopes sourceCanvas={getCanvas} />}
+        {showScopes && <Scopes sourceCanvas={getCanvas} space={space} />}
       </div>
       <Transport onSnapshot={snapshot} />
     </section>

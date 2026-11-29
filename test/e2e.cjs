@@ -157,6 +157,51 @@ function exportPixel(file, t, x, y) {
       check(near(prev[i], ex, 14), `t=${t} (${x},${y}) preview ${prev[i]} ≈ export ${ex}`);
     });
   }
+  // ------------------------------------------------------------------ HDR
+  console.log('HDR');
+  const exportVia = async (format) => {
+    await win.keyboard.press('Escape');
+    await win.keyboard.press('Control+e');
+    await win.waitForSelector('.modal');
+    await win.selectOption('.modal .field:has-text("Format") select', format);
+    await win.click('.modal-foot button.primary');
+    await win.waitForSelector('.export-msg:has-text("Exported to"), .export-msg:has-text("failed")', { timeout: 180000 });
+    const m = await win.textContent('.export-msg');
+    await win.click('.modal-foot button:has-text("Close")');
+    return m;
+  };
+  await S(() => { const s = window.__lumacutStore.getState(); s.newProject(); s.setProjectSettings({ width: 1280, height: 720 }); });
+  await S(async (f) => { await window.__lumacutStore.getState().importFiles(f); }, [path.join(out, 'src_hdr_pq.mp4'), path.join(out, 'src_red.mp4')]);
+  const hm = await S(() => window.__lumacutStore.getState().project.media[0]);
+  check(hm.hdr === 'pq' && hm.hdrPeak === 1000 && hm.bitDepth === 10, `HDR clip detected on import (hdr=${hm.hdr}, peak=${hm.hdrPeak}, ${hm.bitDepth}-bit)`);
+  await win.waitForFunction(() => !!window.__lumacutStore.getState().project.media[0].proxyPath, null, { timeout: 120000 });
+  check(true, 'HDR preview proxy (code-value preserving) generated');
+  await S(() => {
+    const s = window.__lumacutStore.getState(); const [h, red] = s.project.media;
+    const vt = () => window.__lumacutStore.getState().project.tracks.filter((t) => t.type === 'video');
+    s.addMediaToTimeline(h.id, vt()[1].id, 0);
+    s.addMediaToTimeline(red.id, vt()[0].id, 0);
+    const rc = window.__lumacutStore.getState().project.clips.find((c) => c.mediaId === red.id);
+    s.updateClip(rc.id, (c) => { c.duration = 3; c.transform.scale = 0.25; c.transform.y = 200; });
+  });
+  const hdrSamples = [0, 1, 2, 3, 4].map((i) => [1, Math.round(256 * (i + 0.5)), 120]).concat([[1, 100, 650], [1, 640, 560]]);
+  const runHdrCompare = async (label, format) => {
+    const pv = []; for (const [t, x, y] of hdrSamples) pv.push(await previewPixel(t, x, y));
+    const msg = await exportVia(format);
+    check(/Exported to/.test(msg), `${label}: export ${format}`);
+    hdrSamples.forEach(([t, x, y], i) => { const ex = exportPixel(exportBase + '.mp4', t, x, y); check(near(pv[i], ex, 14), `${label} (${x},${y}) preview ${pv[i]} ≈ export ${ex}`); });
+  };
+  await runHdrCompare('HDR clip in SDR project', 'mp4');
+  await S(() => window.__lumacutStore.getState().setProjectSettings({ colorSpace: 'pq', hdrPeak: 1000 }));
+  await runHdrCompare('HDR10 project, SDR deliverable', 'mp4');
+  const hdrMsg = await exportVia('mp4-hdr');
+  const hinfo = require('child_process').spawnSync(FF, ['-hide_banner', '-i', exportBase + '.mp4'], { encoding: 'utf8' }).stderr;
+  check(/Exported to/.test(hdrMsg) && /Main 10/.test(hinfo) && /smpte2084/.test(hinfo), 'HDR10 export from the dialog: HEVC Main 10 PQ');
+  await S(() => { useStoreSet(); function useStoreSet() { window.__lumacutStore.setState({ showScopes: true }); } window.__lumacutStore.getState().select([]); window.__lumacutStore.getState().setPlayhead(1); });
+  await win.click('button.tab:has-text("Media")');
+  await win.waitForTimeout(900);
+  await win.screenshot({ path: path.join(shots, 'ui_hdr.png') });
+
   await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.__forceClose = true; w.close(); });
   await app.close().catch(() => {});
   console.log(failures ? `${failures} check(s) FAILED` : 'E2E OK');

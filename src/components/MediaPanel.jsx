@@ -79,12 +79,13 @@ function MediaBin() {
                 {!m.thumb && <Icon name={m.kind === 'audio' ? 'music' : 'image'} size={28} />}
                 {m.kind !== 'image' && <span className="dur">{fmtShort(m.duration)}</span>}
                 <span className={'kind ' + m.kind}>{m.kind}</span>
+                {m.hdr && <span className="hdr-tag" title={`${m.hdr === 'pq' ? 'HDR10 / PQ' : 'HLG'} · ${m.hdrPeak || 1000} nits peak${m.proxyPath ? '' : ' · optimizing for preview…'}`}>{m.hdr === 'pq' ? 'HDR' : 'HLG'}</span>}
                 {proxy[m.id] !== undefined && <div className="proxy-bar" title="Generating optimized media"><div style={{ width: (proxy[m.id] * 100).toFixed(0) + '%' }} /></div>}
                 <button className="add" title="Add to timeline" onClick={(e) => { e.stopPropagation(); s.addMediaToTimeline(m.id); }}><Icon name="plus" size={14} /></button>
                 <button className="del" title="Remove from project" onClick={(e) => { e.stopPropagation(); if (confirm(`Remove "${m.name}" and its clips from the project?`)) s.removeMedia(m.id); }}><Icon name="trash" size={13} /></button>
               </div>
               <div className="mname">{m.name}</div>
-              <div className="mmeta">{m.kind === 'audio' ? (m.audioCodec || '') : `${m.width}×${m.height}${m.kind === 'video' ? ' · ' + Math.round(m.fps) + 'fps' : ''}`}{m.proxyPath ? ' · proxy' : ''}</div>
+              <div className="mmeta">{m.kind === 'audio' ? (m.audioCodec || '') : `${m.width}×${m.height}${m.kind === 'video' ? ' · ' + Math.round(m.fps) + 'fps' : ''}${m.bitDepth > 8 ? ' · ' + m.bitDepth + '-bit' : ''}`}{m.proxyPath ? ' · proxy' : ''}</div>
             </div>
           ))}
         </div>

@@ -58,6 +58,15 @@ async function probe(file) {
       const tags = (pf[2] || '').split(/[,/]/).map((x) => x.trim());
       info.colorRange = tags.includes('pc') ? 'pc' : tags.includes('tv') ? 'tv' : null;
       info.colorMatrix = tags.find((x) => ['bt709', 'bt470bg', 'smpte170m', 'bt2020nc', 'bt2020c', 'fcc', 'smpte240m', 'bt601'].includes(x)) || null;
+      info.colorTransfer = tags.find((x) => ['smpte2084', 'arib-std-b67', 'bt709', 'smpte170m', 'bt2020-10', 'iec61966-2-1', 'linear'].includes(x)) || null;
+      info.bitDepth = /(1[0-6])le|p010|p016/.test(info.pixFmt) ? parseInt((/(1[0-6])le/.exec(info.pixFmt) || [0, 10])[1], 10) : 8;
+    }
+    // HDR: PQ (HDR10 / Dolby Vision base layer) or HLG, with peak brightness from the static metadata
+    if (info.colorTransfer === 'smpte2084') info.hdr = 'pq';
+    else if (info.colorTransfer === 'arib-std-b67') info.hdr = 'hlg';
+    if (info.hdr) {
+      const md = /max_luminance=([\d.]+)/.exec(stderr), cll = /MaxCLL=(\d+)/.exec(stderr);
+      info.hdrPeak = md && +md[1] > 0 ? Math.round(+md[1]) : cll && +cll[1] > 0 ? +cll[1] : 1000;
     }
     const wh = /,\s*(\d{2,5})x(\d{2,5})/.exec(line);
     if (wh) { info.width = +wh[1]; info.height = +wh[2]; }
@@ -74,7 +83,7 @@ async function probe(file) {
   else if (!info.hasVideo && info.hasAudio) info.kind = 'audio';
   else if (AUDIO_EXT.includes(ext)) info.kind = 'audio';
   if (!info.hasVideo && !info.hasAudio && info.kind !== 'image') throw new Error('Unsupported or unreadable media: ' + path.basename(file));
-  info.needsProxy = info.kind === 'video' && !BROWSER_VIDEO_CODECS.includes(info.videoCodec);
+  info.needsProxy = info.kind === 'video' && (!BROWSER_VIDEO_CODECS.includes(info.videoCodec) || !!info.hdr || (info.bitDepth || 8) > 8);
   return info;
 }
 
@@ -102,12 +111,19 @@ async function waveform(file, cacheDir) {
   return fs.existsSync(out) ? out : null;
 }
 
-/** Create a browser-playable H.264 proxy (like "optimized media" in pro NLEs). */
-async function proxy(file, cacheDir, onProgress, duration) {
-  const out = path.join(cacheDir, 'proxy_' + hashFile(file) + '.mp4');
+/**
+ * Create a browser-playable H.264 proxy (like "optimized media" in pro NLEs).
+ * HDR sources keep their PQ/HLG code values (BT.2020 RGB stored through an explicit BT.709 matrix with
+ * unspecified transfer), so the preview applies the very same input transform/tone mapping as the export.
+ */
+async function proxy(file, cacheDir, onProgress, duration, hdr) {
+  const out = path.join(cacheDir, 'proxy_' + hashFile(file) + (hdr ? '_hdrcv1' : '') + '.mp4');
   if (fs.existsSync(out)) return out;
   const tmp = out + '.part.mp4';
-  const { code } = await run(['-hide_banner', '-y', '-i', file, '-vf', "scale='min(1280,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', tmp], {
+  const vf = hdr
+    ? "scale='min(1280,iw)':-2:flags=bicubic,format=rgb48le,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_trc=unknown:color_primaries=unknown:range=tv"
+    : "scale='min(1280,iw)':-2,format=yuv420p";
+  const { code } = await run(['-hide_banner', '-y', '-i', file, '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', hdr ? '16' : '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', tmp], {
     onStderr: (s) => { const m = /time=(\d+:\d+:\d+(?:\.\d+)?)/.exec(s); if (m && duration) onProgress && onProgress(Math.min(1, parseTime(m[1]) / duration)); },
   });
   if (code !== 0) throw new Error('Proxy generation failed');

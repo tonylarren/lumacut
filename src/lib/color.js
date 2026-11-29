@@ -153,18 +153,24 @@ export function gradeFn(c, userLut) {
   };
 }
 
-/** Bake a clip's grade into an N^3 LUT (Float32Array, r fastest). */
-export function bakeLut(c, userLut, N = 33) {
-  const fn = gradeFn(c, userLut);
+/** Bake (optional input transform) + (optional grade) into an N^3 LUT (Float32Array, r fastest). */
+export function bakeLut(c, userLut, N = 33, inputFn = null) {
+  const fn = c && !isIdentityColor(c) ? gradeFn(c, userLut) : null;
   const data = new Float32Array(N * N * N * 3);
   const out = [0, 0, 0];
   let o = 0;
   for (let b = 0; b < N; b++) for (let g = 0; g < N; g++) for (let r = 0; r < N; r++) {
-    fn(r / (N - 1), g / (N - 1), b / (N - 1), out);
-    data[o++] = out[0]; data[o++] = out[1]; data[o++] = out[2];
+    out[0] = r / (N - 1); out[1] = g / (N - 1); out[2] = b / (N - 1);
+    if (inputFn) inputFn(out[0], out[1], out[2], out);
+    if (fn) fn(out[0], out[1], out[2], out);
+    data[o++] = clamp01(out[0]); data[o++] = clamp01(out[1]); data[o++] = clamp01(out[2]);
   }
   return { size: N, data };
 }
+/** 65^3 LUT of a color-space input transform (sampled with tetrahedral interpolation in preview + export). */
+export const INPUT_LUT_SIZE = 65;
+export const bakeInput = (inputFn) => bakeLut(null, null, INPUT_LUT_SIZE, inputFn);
+
 export function cubeText(lut) {
   const lines = ['TITLE "LumaCut grade"', `LUT_3D_SIZE ${lut.size}`];
   const d = lut.data;

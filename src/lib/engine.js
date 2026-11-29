@@ -2,7 +2,7 @@
 // hidden <video>/<audio> elements, a WebGL pass for key/grade, canvas masks, and a WebAudio mixer.
 // All animated values come from the same expressions the export uses (see animation.js / expr.js).
 import { isVisual, visualTrackOrder } from './model.js';
-import { isIdentityColor, bakeLut, keyUV, isGreenish } from './color.js';
+import { isIdentityColor, bakeLut, bakeInput, keyUV, isGreenish } from './color.js';
 import { clipAnim, animAt, audioFadeGain, kfAst, wipeAlpha, WIPE_EDGE } from './animation.js';
 import { evaluate } from './expr.js';
 import { renderTextImage } from './text.js';
@@ -11,7 +11,11 @@ import { mediaUrl } from './store.js';
 import { baseBox, exprRange, audibleTracks, panMatrix } from './exportGraph.js';
 import { FxGL } from './fx.js';
 import { getLut, onLutLoaded } from './luts.js';
+import { clipSourceSpace, clipSourcePeak, inputTransform, displayTransform } from './hdr.js';
 
+import { hexToWorking } from './hdr.js';
+const bgCache = new Map();
+const hexToWorkingCached = (hex, work) => { const k = hex + work; if (!bgCache.has(k)) bgCache.set(k, hexToWorking(hex, work)); return bgCache.get(k); };
 const makeCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
 export class PreviewEngine {
@@ -26,6 +30,9 @@ export class PreviewEngine {
     this.masks = new Map(); // clipId -> { key, canvas }
     this.grades = new Map(); // clipId -> { key, lut }
     this.work = makeCanvas(2, 2);
+    this.comp = makeCanvas(2, 2); // HDR projects composite here (working signal), then a display pass tone-maps
+    this.compCtx = this.comp.getContext('2d', { willReadFrequently: false });
+    this.workSpace = 'sdr';
     try { this.fx = new FxGL(); if (!this.fx.ok) this.fx = null; } catch (e) { console.warn('WebGL effects unavailable', e); this.fx = null; }
     try { this.audio = new AudioContext(); } catch (_) { this.audio = null; }
     this.tracks = new Map(); // trackId -> { input, gain, splitter... }
@@ -166,15 +173,36 @@ export class PreviewEngine {
     if (!e || e.key !== key) { e = { key, img: renderTextImage(clip, res, makeCanvas) }; this.texts.set(clip.id, e); }
     return e.img;
   }
-  gradeLut(clip) {
-    if (!clip.color || isIdentityColor(clip.color)) return null;
-    const userLut = clip.color.lut ? getLut(clip.color.lut.path) : null;
-    if (clip.color.lut && clip.color.lut.path && !userLut) { /* still loading: grade without it for now */ }
-    const key = JSON.stringify(clip.color) + (userLut ? '|L' : '');
-    let e = this.grades.get(clip.id);
-    if (!e || e.key !== key) { e = { key, lut: bakeLut(clip.color, userLut, 33) }; this.grades.set(clip.id, e); }
-    return { key: clip.id + key, lut: e.lut };
+  /** Input-transform LUT (source signal -> working signal), shared by all clips with the same conversion. */
+  inputLut(src, work, peak) {
+    const fn = inputTransform(src, work, peak);
+    if (!fn) return null;
+    const key = `${src}>${work}@${peak}`;
+    this.inputs = this.inputs || new Map();
+    if (!this.inputs.has(key)) this.inputs.set(key, { key, lut: bakeInput(fn) });
+    return this.inputs.get(key);
   }
+  /** { input, grade } LUT stages for a clip (each null when identity). */
+  clipLuts(clip, media, project) {
+    const work = project.colorSpace || 'sdr';
+    let src = clipSourceSpace(clip, media);
+    // an HDR source not yet optimized is decoded (and tone mapped) by Chromium itself -> treat as SDR
+    if (src !== 'sdr' && clip.type === 'video' && !(media && media.proxyPath)) src = 'sdr';
+    const input = this.inputLut(src, work, clipSourcePeak(clip, media));
+    const grade = clip.type !== 'text' && clip.color && !isIdentityColor(clip.color) ? clip.color : null;
+    let g = null;
+    if (grade) {
+      const userLut = grade.lut ? getLut(grade.lut.path) : null;
+      const key = JSON.stringify(grade) + (userLut ? '|L' : '');
+      let e = this.grades.get(clip.id);
+      if (!e || e.key !== key) { e = { key, lut: bakeLut(grade, userLut, 33) }; this.grades.set(clip.id, e); }
+      g = { key: clip.id + key, lut: e.lut };
+    }
+    return { input, grade: g };
+  }
+  displayLut(project) { return this.inputLut(project.colorSpace, 'sdr', project.hdrPeak || 1000); }
+  /** Canvas the scopes should analyse: the working signal (HDR) or the viewer image (SDR). */
+  scopeSource() { return this.workSpace !== 'sdr' ? this.comp : this.canvas; }
   maskCanvas(clip, w, h) {
     const key = JSON.stringify(clip.mask) + `|${w}x${h}`;
     let e = this.masks.get(clip.id);
@@ -183,14 +211,14 @@ export class PreviewEngine {
   }
 
   /** Apply key/grade/mask/wipes into an offscreen canvas of size w x h. */
-  process(clip, src, w, h, st) {
+  process(clip, src, w, h, st, media, project, raw = false) {
     let out = src;
-    const keyOn = clip.key && clip.key.enabled && clip.type !== 'text';
-    const lut = clip.type !== 'text' ? this.gradeLut(clip) : null;
-    if ((keyOn || lut) && this.fx) {
+    const keyOn = clip.key && clip.key.enabled && clip.type !== 'text' && !raw;
+    const luts = raw ? { input: null, grade: null } : this.clipLuts(clip, media, project);
+    if ((keyOn || luts.input || luts.grade) && this.fx) {
       out = this.fx.process(src, w, h, {
         key: keyOn ? { uv: keyUV(clip.key.color), sim: clip.key.similarity, blend: clip.key.blend, spill: clip.key.spill, green: isGreenish(clip.key.color) } : null,
-        lut,
+        input: luts.input, lut: luts.grade,
       });
     }
     const masked = hasMask(clip) && clip.type !== 'text';
@@ -232,13 +260,18 @@ export class PreviewEngine {
   }
 
   /** Draw frame at time t. selection: array of clip ids to outline. */
-  draw(project, t, selection = [], outline = true) {
-    const { canvas, ctx } = this;
+  draw(project, t, selection = [], outline = true, opts = {}) {
+    const { canvas } = this;
     const W = project.width, H = project.height;
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    const work = project.colorSpace || 'sdr';
+    this.workSpace = work;
+    const hdr = work !== 'sdr' && !opts.rawClipId;
+    if (hdr && (this.comp.width !== W || this.comp.height !== H)) { this.comp.width = W; this.comp.height = H; }
+    const ctx = hdr ? this.compCtx : this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = project.background || '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = hdr ? hexToWorkingCached(project.background || '#000000', work) : (project.background || '#000'); ctx.fillRect(0, 0, W, H);
     const media = Object.fromEntries(project.media.map((m) => [m.id, m]));
     const boxes = [];
     for (const track of visualTrackOrder(project)) {
@@ -264,7 +297,7 @@ export class PreviewEngine {
         // processing resolution: like the export (box at max scale), capped by the source size
         const k = Math.min(1, srcW / Math.max(1, bb.w * smax), 1920 / Math.max(1, bb.w * smax));
         const pw = Math.max(2, Math.round(bb.w * smax * k)), ph = Math.max(2, Math.round(bb.h * smax * k));
-        const img = this.process(c, src, pw, ph, st);
+        const img = this.process(c, src, pw, ph, st, m, project, opts.rawClipId === c.id);
         const cx = W / 2 + st.x, cy = H / 2 + st.y;
         ctx.save();
         ctx.translate(cx, cy);
@@ -278,13 +311,19 @@ export class PreviewEngine {
       }
     }
     this.boxes = boxes;
+    if (hdr) { // display transform: working HDR signal -> SDR monitor
+      const shown = this.fx ? this.fx.process(this.comp, W, H, { key: null, input: this.displayLut(project), lut: null }) : this.comp;
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0); this.ctx.globalAlpha = 1; this.ctx.filter = 'none';
+      this.ctx.drawImage(shown, 0, 0);
+    }
+    const octx = this.ctx;
     if (outline) {
       for (const b of boxes) {
         if (!selection.includes(b.id)) continue;
-        ctx.save(); ctx.translate(b.cx, b.cy); ctx.rotate((b.rot * Math.PI) / 180);
-        ctx.strokeStyle = '#3ea6ff'; ctx.lineWidth = Math.max(2, W / 640); ctx.setLineDash([W / 100, W / 160]);
-        ctx.strokeRect(-b.w / 2, -b.h / 2, b.w, b.h);
-        ctx.restore();
+        octx.save(); octx.translate(b.cx, b.cy); octx.rotate((b.rot * Math.PI) / 180);
+        octx.strokeStyle = '#3ea6ff'; octx.lineWidth = Math.max(2, W / 640); octx.setLineDash([W / 100, W / 160]);
+        octx.strokeRect(-b.w / 2, -b.h / 2, b.w, b.h);
+        octx.restore();
       }
     }
   }

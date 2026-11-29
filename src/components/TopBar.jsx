@@ -22,6 +22,7 @@ export default function TopBar() {
         <input className="proj-name" value={s.project.name} onChange={(e) => s.setProjectSettings({ name: e.target.value })} aria-label="Project name" />
         {s.dirty && <span className="dirty" title="Unsaved changes">●</span>}
         <span className="proj-meta">{s.project.width}×{s.project.height} · {s.project.fps} fps</span>
+        {(s.project.colorSpace || 'sdr') !== 'sdr' && <span className="hdr-chip" title="HDR timeline">{s.project.colorSpace === 'pq' ? 'HDR10' : 'HLG'}</span>}
       </div>
       <div className="tb-group right">
         {s.importing > 0 && <span className="busy">Importing {s.importing}…</span>}

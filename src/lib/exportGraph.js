@@ -1,11 +1,15 @@
 // Builds an FFmpeg command (inputs + filter_complex script + helper files) from a project.
 import { isVisual, projectDuration, visualTrackOrder } from './model.js';
-import { isIdentityColor, bakeLut, cubeText, isGreenish } from './color.js';
+import { isIdentityColor, bakeLut, bakeInput, cubeText, isGreenish } from './color.js';
 import { clipAnim, kfAst, WIPE_EDGE } from './animation.js';
 import { E, evaluate, toFF, isConst } from './expr.js';
 import { hasMask } from './mask.js';
+import { clipSourceSpace, clipSourcePeak, inputTransform, displayTransform, hexToWorking } from './hdr.js';
 
 export const EXPORT_FORMATS = [
+  { id: 'mp4-hdr', name: 'MP4 · HEVC 10-bit HDR', ext: 'mp4', video: true, hdr: true },
+  { id: 'mov-hdr', name: 'QuickTime MOV · HEVC 10-bit HDR', ext: 'mov', video: true, hdr: true },
+  { id: 'webm-hdr', name: 'WebM · VP9 10-bit HDR', ext: 'webm', video: true, hdr: true },
   { id: 'mp4', name: 'MP4 (H.264)', ext: 'mp4', video: true },
   { id: 'mp4-hevc', name: 'MP4 (H.265 / HEVC)', ext: 'mp4', video: true },
   { id: 'mov', name: 'QuickTime MOV (H.264)', ext: 'mov', video: true },
@@ -106,6 +110,11 @@ export function buildExport(project, opts, assets = {}) {
   const mediaById = Object.fromEntries(project.media.map((m) => [m.id, m]));
   const trackById = Object.fromEntries(project.tracks.map((t) => [t.id, t]));
   const textA = assets.text || {}, maskA = assets.mask || {}, lutA = assets.luts || {};
+  const work = project.colorSpace || 'sdr';
+  const deep = work !== 'sdr'; // HDR project: 16-bit clip processing + 10-bit 4:4:4 compositing
+  const hdrPeak = project.hdrPeak || 1000;
+  const hdrOut = deep && fmt.hdr;
+  if (fmt.hdr && !deep) throw new Error('HDR formats need an HDR project (Project settings → Color space)');
   const args = [], graph = [], files = [];
   let inputIdx = 0;
   const addInput = (a) => { args.push(...a); return inputIdx++; };
@@ -114,7 +123,9 @@ export function buildExport(project, opts, assets = {}) {
   // ---------- VIDEO ----------
   const clipInput = {};
   if (fmt.video) {
-    graph.push(`color=c=${(project.background || '#000000').replace('#', '0x')}:s=${W}x${H}:r=${FPS}:d=${r(total + 0.5)},format=rgba[base0]`);
+    const bg = hexToWorking(project.background || '#000000', work).replace('#', '0x');
+    if (deep) graph.push(`color=c=${bg}:s=${W}x${H}:r=${FPS}:d=${r(total + 0.5)},format=rgba64le,scale=out_color_matrix=bt2020:out_range=tv,format=yuv444p10le[base0]`);
+    else graph.push(`color=c=${bg}:s=${W}x${H}:r=${FPS}:d=${r(total + 0.5)},format=rgba[base0]`);
     let cur = 'base0'; let n = 0;
     for (const track of visualTrackOrder(project)) {
       if (track.hidden) continue;
@@ -147,29 +158,40 @@ export function buildExport(project, opts, assets = {}) {
         const box = baseBox(c, m, W, H, textA[c.id]);
         const PW = even(box.w * smax), PH = even(box.h * smax);
         chain.push(`scale=${PW}:${PH}:flags=bicubic`, 'setsar=1');
-        if (c.type === 'video') chain.push(...colorMatrixFilters(m));
-        // chroma key + spill
+        // color management: source signal -> working signal (+ grade), baked into one LUT
+        const srcSpace = clipSourceSpace(c, m);
+        const hdrSrc = c.type === 'video' && srcSpace !== 'sdr';
+        const hi = deep || hdrSrc; // process this clip at 16 bits per channel
+        const RGBA = hi ? 'rgba64le' : 'rgba';
+        if (c.type === 'video' && !hdrSrc) chain.push(...colorMatrixFilters(m));
+        chain.push(`format=${RGBA}`); // HDR sources: YUV->RGB uses the file's BT.2020 tag
+        // chroma key + spill (on the source signal, BT.601 chroma like the preview shader)
         if (c.key && c.key.enabled && c.type !== 'text') {
           const hex = c.key.color.replace('#', '0x');
-          chain.push('format=yuva444p', `chromakey=color=${hex}:similarity=${r(c.key.similarity)}:blend=${r(c.key.blend)}`, 'format=rgba');
+          if (hi) chain.push('scale=out_color_matrix=bt601:out_range=tv', 'format=yuva444p16le', `chromakey=color=${hex}:similarity=${r(c.key.similarity)}:blend=${r(c.key.blend)}`, 'scale=in_color_matrix=bt601:in_range=tv', `format=${RGBA}`);
+          else chain.push('format=yuva444p', `chromakey=color=${hex}:similarity=${r(c.key.similarity)}:blend=${r(c.key.blend)}`, 'format=rgba');
           if (c.key.spill > 0) {
             const green = isGreenish(c.key.color);
             chain.push(`despill=type=${green ? 'green' : 'blue'}:mix=0.5:expand=0:red=0:green=${green ? r(-c.key.spill) : 0}:blue=${green ? 0 : r(-c.key.spill)}:brightness=0`);
+            if (hi) chain.push(`format=${RGBA}`);
           }
-        } else chain.push('format=rgba');
-        // color grade baked into one 3D LUT
-        if (c.type !== 'text' && !isIdentityColor(c.color)) {
-          const name = `grade_${n}.cube`;
-          files.push({ name, content: cubeText(bakeLut(c.color, c.color.lut ? lutA[c.color.lut.path] : null)) });
-          chain.push(`lut3d=file=${name}:interp=trilinear`);
         }
+        const inFn = inputTransform(srcSpace, work, clipSourcePeak(c, m));
+        const grade = c.type !== 'text' && !isIdentityColor(c.color) ? c.color : null;
+        // stage 1: source -> working signal (65^3, tetrahedral) · stage 2: the clip's grade
+        if (inFn) { files.push({ name: `in_${n}.cube`, content: cubeText(bakeInput(inFn)) }); chain.push(`lut3d=file=in_${n}.cube:interp=tetrahedral`); }
+        if (grade) {
+          files.push({ name: `grade_${n}.cube`, content: cubeText(bakeLut(grade, grade.lut ? lutA[grade.lut.path] : null, 33)) });
+          chain.push(`lut3d=file=grade_${n}.cube:interp=${hi ? 'tetrahedral' : 'trilinear'}`);
+        }
+        if (hdrSrc && !deep) chain.push('format=rgba'); // tone-mapped to SDR: back to 8-bit compositing
         // shape mask (multiplies alpha)
         let head = `[${idx}:v]`;
         if (hasMask(c) && maskA[c.id] && c.type !== 'text') {
           const mi = addInput(['-loop', '1', '-t', String(r(c.duration + 0.5)), '-i', maskA[c.id]]);
           pre.push(`${head}${chain.join(',')},split[mk${n}a][mk${n}b]`);
           pre.push(`[mk${n}b]alphaextract[mk${n}c]`);
-          pre.push(`[${mi}:v]scale=${PW}:${PH},format=rgba,alphaextract[mk${n}m]`);
+          pre.push(`[${mi}:v]scale=${PW}:${PH},format=${deep ? 'rgba64le' : 'rgba'},alphaextract[mk${n}m]`);
           pre.push(`[mk${n}c][mk${n}m]blend=all_mode=multiply:shortest=1[mk${n}d]`);
           pre.push(`[mk${n}a][mk${n}d]alphamerge[mk${n}e]`);
           head = `[mk${n}e]`; chain.length = 0;
@@ -217,6 +239,7 @@ export function buildExport(project, opts, assets = {}) {
           files.push({ name, content: lines.join('\n') + '\n' });
           chain.unshift(`sendcmd=f=${name}`);
         }
+        if (deep) chain.push('scale=out_color_matrix=bt2020:out_range=tv', 'format=yuva444p10le');
         chain.push(`setpts=PTS-STARTPTS+${r(c.start)}/TB`);
         const label = `v${n}`;
         graph.push(...pre);
@@ -224,20 +247,29 @@ export function buildExport(project, opts, assets = {}) {
         const tl = `(t-${r(c.start)})`;
         const xe = toFF(E.add(W / 2 - OW / 2, anim.x), tl), ye = toFF(E.add(H / 2 - OH / 2, anim.y), tl);
         const next = `base${n + 1}`;
-        graph.push(`[${cur}][${label}]overlay=x='${xe}':y='${ye}':eof_action=pass:eval=frame:format=rgb:enable='between(t,${r(c.start)},${r(c.start + c.duration)})'[${next}]`);
+        graph.push(`[${cur}][${label}]overlay=x='${xe}':y='${ye}':eof_action=pass:eval=frame:format=${deep ? 'yuv444p10' : 'rgb'}:enable='between(t,${r(c.start)},${r(c.start + c.duration)})'[${next}]`);
         cur = next; n++;
       }
     }
     const post = [`trim=start=${r(rs)}:end=${r(re)}`, 'setpts=PTS-STARTPTS'];
     const ow = opts.width || W, oh = opts.height || H;
+    const size = ow !== W || oh !== H ? `${even(ow)}:${even(oh)}:` : '';
+    if (deep && !hdrOut) { // HDR timeline delivered as SDR: tone map with the same transform the viewer uses
+      files.push({ name: 'display.cube', content: cubeText(bakeInput(displayTransform(work, hdrPeak))) });
+      post.push('scale=in_color_matrix=bt2020:in_range=tv', 'format=rgba64le', 'lut3d=file=display.cube:interp=tetrahedral', 'format=rgba');
+    }
     if (fmt.id === 'gif') {
       const gw = Math.min(ow, 720);
       graph.push(`[${cur}]${post.join(',')},fps=${Math.min(FPS, 15)},scale=${gw}:-2:flags=lanczos,split[g1][g2]`);
       graph.push('[g1]palettegen=stats_mode=diff[pal]');
       graph.push('[g2][pal]paletteuse=dither=bayer:bayer_scale=4[vout]');
+    } else if (hdrOut) {
+      if (size) post.push(`scale=${size}flags=lanczos`);
+      post.push('format=yuv420p10le');
+      graph.push(`[${cur}]${post.join(',')}[vout]`);
     } else {
       // RGB -> BT.709 limited-range YUV, tagged so players decode it the same way
-      post.push(`scale=${ow !== W || oh !== H ? `${even(ow)}:${even(oh)}:` : ''}flags=lanczos:out_color_matrix=bt709:out_range=tv`);
+      post.push(`scale=${size}flags=lanczos:out_color_matrix=bt709:out_range=tv`);
       post.push('format=yuv420p');
       graph.push(`[${cur}]${post.join(',')}[vout]`);
     }
@@ -290,7 +322,19 @@ export function buildExport(project, opts, assets = {}) {
   const q = opts.quality || 'high';
   const pick = (h, m, l) => String(q === 'high' ? h : q === 'medium' ? m : l);
   const enc = opts.encoder || 'cpu';
+  const trc = work === 'hlg' ? 'arib-std-b67' : 'smpte2084';
+  const hdrTags = ['-color_primaries', 'bt2020', '-color_trc', trc, '-colorspace', 'bt2020nc', '-color_range', 'tv'];
   switch (fmt.id) {
+    case 'mp4-hdr': case 'mov-hdr': {
+      const x265 = [`colorprim=bt2020`, `transfer=${trc}`, 'colormatrix=bt2020nc', 'range=limited', 'repeat-headers=1', 'log-level=error'];
+      if (work === 'pq') x265.push('hdr10=1', 'hdr10-opt=1', `master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${Math.round(hdrPeak * 10000)},1)`, `max-cll=${Math.round(hdrPeak)},${Math.round(hdrPeak * 0.4)}`);
+      args.push('-c:v', 'libx265', '-preset', 'medium', '-crf', pick(18, 22, 26), '-profile:v', 'main10', '-pix_fmt', 'yuv420p10le', '-x265-params', x265.join(':'), '-tag:v', 'hvc1', ...hdrTags,
+        '-r', String(opts.fps || FPS), '-c:a', 'aac', '-b:a', pick('256k', '192k', '128k'), '-movflags', '+faststart');
+      break;
+    }
+    case 'webm-hdr':
+      args.push('-c:v', 'libvpx-vp9', '-profile:v', '2', '-pix_fmt', 'yuv420p10le', '-b:v', '0', '-crf', pick(26, 32, 38), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '4', ...hdrTags, '-r', String(opts.fps || FPS), '-c:a', 'libopus', '-b:a', '160k');
+      break;
     case 'mp4': case 'mov': case 'mp4-hevc': {
       const hevc = fmt.id === 'mp4-hevc';
       if (enc === 'nvenc') args.push('-c:v', hevc ? 'hevc_nvenc' : 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', pick(19, 24, 30), '-b:v', '0');
