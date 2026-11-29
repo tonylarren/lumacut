@@ -17,9 +17,19 @@ Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push
 
 **Editing**
 - Multi-track timeline with unlimited video and audio tracks. Video tracks are layered like Resolve (V1 at the bottom).
-- Drag and drop from the media bin or straight from Explorer. Double-click a clip in the bin to append it.
-- Move clips between tracks, trim both edges, **split** at the playhead (`S`) or with the **Blade tool** (`B`).
-- Snapping to clip edges and the playhead, ripple delete (`Shift+Del`), duplicate, copy/paste, select all.
+- Drag and drop:
+  - From the media bin, with a ghost preview of where the clip will land. Ctrl/Shift-click several items to drag them in together.
+  - Straight from Explorer onto a track: the file is imported and placed exactly where you drop it.
+  - Onto the zone above or below the tracks to create a new track.
+- Clips never overlap. While dragging, a clip slides into the nearest free space on the target track, so what you see is where it lands. Moves are frame-accurate, show a live timecode/offset tooltip, snap to edges and the playhead (`N` toggles snapping), and auto-scroll at the timeline edges.
+- Trim either edge, limited by the media length and the neighbouring clip. **Alt+drag** an edge for a ripple trim; following clips move with it.
+- Marquee (rubber-band) selection. Ctrl-click toggles a clip, Shift-click adds. Click empty track space to move the playhead.
+- Right-click menus on clips (split, trim to playhead, copy, duplicate, speed, reset, delete/ripple delete) and on tracks (paste here, add/delete tracks, select all on track).
+- **Split** at the playhead (`S`) or with the **Blade tool** (`B`). Keyboard editing:
+  - `[` / `]` trim to the playhead.
+  - `,` / `.` nudge by a frame (Shift: 10 frames).
+  - `↑` / `↓` jump between edit points.
+- Clips show real filmstrip thumbnails and waveforms. Track height can be set to S, M or L.
 - Track controls: hide, mute, lock and delete.
 - Full undo/redo history (150 steps), autosave with crash recovery, and `.lumacut` project files.
 
@@ -94,6 +104,9 @@ Builds come from the **Actions** tab (artifact `LumaCut-Windows`). When you push
 | V / B | Select / Blade tool | Ctrl+Z / Ctrl+Y | Undo / redo |
 | + / − or Ctrl+wheel | Zoom timeline | Ctrl+S / Ctrl+Shift+S | Save / save as |
 | Ctrl+I | Import media | Ctrl+E | Export |
+| [ / ] | Trim clip start / end to playhead | , / . | Nudge clip 1 frame (Shift: 10) |
+| ↑ / ↓ | Previous / next edit point | N | Toggle snapping |
+| Alt+drag clip edge | Ripple trim | Shift+Z | Zoom to fit |
 
 ## Building from source
 

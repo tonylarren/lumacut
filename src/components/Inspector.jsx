@@ -284,7 +284,7 @@ function ProjectInfo() {
       </tbody></table>
       <div className="shortcuts">
         <div className="subhead">Keyboard shortcuts</div>
-        {[['Space', 'Play / Pause'], ['S / Ctrl+B', 'Split at playhead'], ['Del', 'Delete'], ['Shift+Del', 'Ripple delete'], ['Ctrl+D', 'Duplicate'], ['Ctrl+C / V', 'Copy / Paste'], ['Ctrl+Z / Y', 'Undo / Redo'], ['← / →', 'Step frame (Shift: 1s)'], ['Home / End', 'Start / End'], ['J / K / L', 'Back 5s / Pause / Fwd 5s'], ['V / B', 'Select / Blade tool'], ['+ / −', 'Zoom timeline'], ['Ctrl+S', 'Save'], ['Ctrl+E', 'Export'], ['Ctrl+I', 'Import']].map(([k, v]) => <div key={k} className="sc"><kbd>{k}</kbd><span>{v}</span></div>)}
+        {[['Space', 'Play / Pause'], ['S / Ctrl+B', 'Split at playhead'], ['Del', 'Delete'], ['Shift+Del', 'Ripple delete'], ['Ctrl+D', 'Duplicate'], ['Ctrl+C / V', 'Copy / Paste'], ['Ctrl+Z / Y', 'Undo / Redo'], ['← / →', 'Step frame (Shift: 1s)'], ['↑ / ↓', 'Previous / next edit'], [', / .', 'Nudge clip 1 frame (Shift: 10)'], ['[ / ]', 'Trim start / end to playhead'], ['Alt+drag edge', 'Ripple trim'], ['N', 'Toggle snapping'], ['Shift+Z', 'Zoom to fit'], ['Home / End', 'Start / End'], ['J / K / L', 'Back 5s / Pause / Fwd 5s'], ['V / B', 'Select / Blade tool'], ['+ / −', 'Zoom timeline'], ['Ctrl+S', 'Save'], ['Ctrl+E', 'Export'], ['Ctrl+I', 'Import']].map(([k, v]) => <div key={k} className="sc"><kbd>{k}</kbd><span>{v}</span></div>)}
       </div>
     </div>
   );

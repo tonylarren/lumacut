@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('lumacut', {
   openMediaDialog: () => ipcRenderer.invoke('dialog:openMedia'),
   probe: (file) => ipcRenderer.invoke('media:probe', file),
   makeProxy: (file, duration, hdr) => ipcRenderer.invoke('media:proxy', file, duration, hdr),
+  makeStrip: (file, duration) => ipcRenderer.invoke('media:strip', file, duration),
   fileExists: (file) => ipcRenderer.invoke('media:exists', file),
   onProxyProgress: (cb) => { const h = (_e, f, p) => cb(f, p); ipcRenderer.on('media:proxy-progress', h); return () => ipcRenderer.off('media:proxy-progress', h); },
   saveProject: (json, currentPath, saveAs) => ipcRenderer.invoke('project:save', json, currentPath, saveAs),

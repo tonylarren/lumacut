@@ -74,6 +74,7 @@ function setupIpc() {
     return info;
   });
   ipcMain.handle('media:proxy', async (e, file, duration, hdr) => ff.proxy(file, cacheDir(), (p) => e.sender.send('media:proxy-progress', file, p), duration, hdr));
+  ipcMain.handle('media:strip', async (_e, file, duration) => ff.strip(file, cacheDir(), duration));
   ipcMain.handle('media:exists', (_e, file) => fs.existsSync(file));
 
   ipcMain.handle('project:save', async (_e, json, currentPath, saveAs) => {

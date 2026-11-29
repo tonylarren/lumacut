@@ -9,6 +9,7 @@ import { defaultColor } from '../lib/model.js';
 import { importFlow } from '../lib/actions.js';
 import Captions from './Captions.jsx';
 import Mixer from './Mixer.jsx';
+import { binDrag } from './Timeline.jsx';
 
 const TABS = [
   { id: 'media', icon: 'film', label: 'Media' },
@@ -49,14 +50,24 @@ function MediaBin() {
   const s = useStore.getState();
   const [filter, setFilter] = useState('all');
   const [over, setOver] = useState(false);
+  const [picked, setPicked] = useState([]);
   const list = media.filter((m) => filter === 'all' || m.kind === filter);
+  const anchor = React.useRef(null);
+  const pick = (e, m) => {
+    if (e.ctrlKey || e.metaKey) { setPicked((p) => (p.includes(m.id) ? p.filter((x) => x !== m.id) : [...p, m.id])); anchor.current = m.id; return; }
+    if (e.shiftKey && anchor.current) {
+      const a = list.findIndex((x) => x.id === anchor.current), b = list.findIndex((x) => x.id === m.id);
+      setPicked(list.slice(Math.min(a, b), Math.max(a, b) + 1).map((x) => x.id)); return;
+    }
+    setPicked([m.id]); anchor.current = m.id;
+  };
   const onDrop = (e) => {
-    e.preventDefault(); setOver(false);
+    e.preventDefault(); e.stopPropagation(); setOver(false);
     const files = Array.from(e.dataTransfer.files || []).map((f) => window.lumacut.pathForFile(f)).filter(Boolean);
     if (files.length) s.importFiles(files);
   };
   return (
-    <div className={'bin ' + (over ? 'drop-over' : '')} onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setOver(true); } }} onDragLeave={() => setOver(false)} onDrop={onDrop}>
+    <div className={'bin ' + (over ? 'drop-over' : '')} onDragOver={(e) => { if (e.dataTransfer.types.includes('Files') && !binDrag.ids) { e.preventDefault(); e.stopPropagation(); setOver(true); } }} onDragLeave={() => setOver(false)} onDrop={onDrop}>
       <div className="bin-head">
         <button className="btn primary block" onClick={importFlow}><Icon name="import" /> Import media</button>
         <div className="chips">
@@ -72,8 +83,16 @@ function MediaBin() {
       ) : (
         <div className="media-grid">
           {list.map((m) => (
-            <div key={m.id} className="media-item" draggable title={m.path + '\n\nDouble-click to add to timeline'}
-              onDragStart={(e) => { e.dataTransfer.setData('application/x-lumacut-media', m.id); e.dataTransfer.effectAllowed = 'copy'; }}
+            <div key={m.id} className={'media-item ' + (picked.includes(m.id) ? 'picked' : '')} draggable title={m.path + '\n\nDrag to the timeline · double-click to append · Ctrl/Shift-click to select several'}
+              onClick={(e) => pick(e, m)}
+              onDragStart={(e) => {
+                const ids = picked.includes(m.id) ? list.filter((x) => picked.includes(x.id)).map((x) => x.id) : [m.id];
+                if (!picked.includes(m.id)) setPicked([m.id]);
+                binDrag.ids = ids;
+                e.dataTransfer.setData('application/x-lumacut-media', ids.join(','));
+                e.dataTransfer.effectAllowed = 'copy';
+              }}
+              onDragEnd={() => { binDrag.ids = null; }}
               onDoubleClick={() => s.addMediaToTimeline(m.id)}>
               <div className="thumb" style={m.thumb ? { backgroundImage: `url("${mediaUrl(m.thumb)}")` } : null}>
                 {!m.thumb && <Icon name={m.kind === 'audio' ? 'music' : 'image'} size={28} />}

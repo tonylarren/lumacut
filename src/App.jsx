@@ -8,11 +8,13 @@ import Timeline from './components/Timeline.jsx';
 import { ExportDialog, SettingsDialog } from './components/Dialogs.jsx';
 import { openProjectFlow, importFlow, confirmDiscard } from './lib/actions.js';
 import { projectDuration } from './lib/model.js';
+import { Icon } from './components/ui.jsx';
 
 export default function App() {
   const dialog = useStore((s) => s.dialog);
   const toast = useStore((s) => s.toast);
   const [restore, setRestore] = useState(null);
+  const [fileDrag, setFileDrag] = useState(false);
   const [tlHeight, setTlHeight] = useState(() => { try { return +localStorage.getItem('tlHeight') || 300; } catch { return 300; } });
 
   useEffect(() => {
@@ -40,6 +42,14 @@ export default function App() {
       else if (k === ' ') { handled(); st.setPlaying(!st.playing); }
       else if (k === 's') { handled(); st.splitAt(st.playhead); }
       else if (k === 'delete' || k === 'backspace') { handled(); st.deleteSelection(e.shiftKey); }
+      else if (k === ',' || k === '<') { handled(); st.nudgeSelection(e.shiftKey ? -10 : -1); }
+      else if (k === '.' || k === '>') { handled(); st.nudgeSelection(e.shiftKey ? 10 : 1); }
+      else if (k === '[') { handled(); st.trimToPlayhead('start'); }
+      else if (k === ']') { handled(); st.trimToPlayhead('end'); }
+      else if (k === 'arrowup') { handled(); st.jumpEdit(-1); }
+      else if (k === 'arrowdown') { handled(); st.jumpEdit(1); }
+      else if (k === 'n') { st.toggleSnapping(); st.notify(useStore.getState().snapping ? 'Snapping on' : 'Snapping off'); }
+      else if (k === 'z' && e.shiftKey) { window.dispatchEvent(new CustomEvent('lumacut:fit')); }
       else if (k === 'arrowleft') { handled(); st.setPlaying(false); st.setPlayhead(st.playhead - (e.shiftKey ? 1 : 1 / fps)); }
       else if (k === 'arrowright') { handled(); st.setPlaying(false); st.setPlayhead(st.playhead + (e.shiftKey ? 1 : 1 / fps)); }
       else if (k === 'home') { handled(); st.setPlayhead(0); }
@@ -49,8 +59,8 @@ export default function App() {
       else if (k === 'l') { st.setPlaying(true); }
       else if (k === 'v') { st.setTool('select'); }
       else if (k === 'b') { st.setTool('blade'); }
-      else if (k === '=' || k === '+') { st.setZoom(st.zoom * 1.3); }
-      else if (k === '-') { st.setZoom(st.zoom / 1.3); }
+      else if (k === '=' || k === '+') { window.dispatchEvent(new CustomEvent('lumacut:zoom', { detail: 1.3 })); }
+      else if (k === '-') { window.dispatchEvent(new CustomEvent('lumacut:zoom', { detail: 1 / 1.3 })); }
       else if (k === 'escape') { st.select([]); st.setDialog(null); }
     };
     window.addEventListener('keydown', onKey);
@@ -67,10 +77,21 @@ export default function App() {
     const iv = setInterval(() => { const st = useStore.getState(); if (st.dirty && st.project.clips.length) window.lumacut.autosave(JSON.stringify(st.project)); }, 60000);
     window.lumacut.loadAutosave().then((json) => { try { const p = JSON.parse(json); if (p && p.clips && p.clips.length) setRestore(json); } catch {} });
     // Prevent the window from navigating when files are dropped outside the bin
+    // Files dropped anywhere outside the bin/timeline are imported (exactly once); show an overlay while dragging files in
+    let depth = 0;
+    const isFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+    const enter = (e) => { if (isFiles(e)) { depth++; setFileDrag(true); } };
+    const leave = (e) => { if (isFiles(e)) { depth = Math.max(0, depth - 1); if (!depth) setFileDrag(false); } };
     const stop = (e) => { e.preventDefault(); };
-    const dropAnywhere = (e) => { e.preventDefault(); const files = Array.from(e.dataTransfer?.files || []).map((f) => window.lumacut.pathForFile(f)).filter(Boolean); if (files.length) useStore.getState().importFiles(files); };
+    const dropAnywhere = (e) => {
+      e.preventDefault(); depth = 0; setFileDrag(false);
+      const files = Array.from(e.dataTransfer?.files || []).map((f) => window.lumacut.pathForFile(f)).filter(Boolean);
+      if (files.length) useStore.getState().importFiles(files).then((ids) => { if (ids.length) useStore.getState().notify(`Imported ${ids.length} file${ids.length > 1 ? 's' : ''} — drag them onto the timeline`); });
+    };
+    const endAny = () => { depth = 0; setFileDrag(false); };
+    window.addEventListener('dragenter', enter, true); window.addEventListener('dragleave', leave, true); window.addEventListener('drop', endAny, true);
     window.addEventListener('dragover', stop); window.addEventListener('drop', dropAnywhere);
-    return () => { window.removeEventListener('keydown', onKey); clearInterval(iv); window.removeEventListener('dragover', stop); window.removeEventListener('drop', dropAnywhere); };
+    return () => { window.removeEventListener('keydown', onKey); clearInterval(iv); window.removeEventListener('dragover', stop); window.removeEventListener('drop', dropAnywhere); window.removeEventListener('dragenter', enter, true); window.removeEventListener('dragleave', leave, true); window.removeEventListener('drop', endAny, true); };
   }, []);
 
   const startResize = (e) => {
@@ -92,6 +113,7 @@ export default function App() {
       <Timeline />
       {dialog === 'export' && <ExportDialog />}
       {dialog === 'settings' && <SettingsDialog />}
+      {fileDrag && <div className="file-drop-overlay"><div><Icon name="import" size={40} /><b>Drop to import</b><span>Drop on the timeline to import and place the clip there</span></div></div>}
       {toast && <div className={'toast ' + toast.kind} key={toast.id} onClick={() => useStore.setState({ toast: null })}>{toast.msg}</div>}
       {restore && (
         <div className="restore-banner">

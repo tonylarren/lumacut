@@ -4,6 +4,7 @@ import { kfAst, kfAt, setKeyframe, removeKeyframe, shiftKeyframes, KF_PROPS } fr
 import { evaluate } from './expr.js';
 
 const api = () => window.lumacut;
+const inFlight = new Map(); // path -> Promise<mediaId> while probing
 const clone = (o) => structuredClone(o);
 const HISTORY_LIMIT = 150;
 
@@ -18,6 +19,22 @@ function scaleStyle(style, p) {
   if (text.size === undefined) text.size = Math.round(96 * k);
   for (const key of ['x', 'y']) if (transform[key] !== undefined) transform[key] = Math.round(transform[key] * k);
   return { text, transform };
+}
+/** Nearest start >= 0 on a track where [start, start+duration) is free (ignoring some clips). */
+export function freeStart(project, trackId, duration, desired, ignoreIds = []) {
+  const busy = project.clips.filter((c) => c.trackId === trackId && !ignoreIds.includes(c.id)).map((c) => [c.start, c.start + c.duration]).sort((a, b) => a[0] - b[0]);
+  const want = Math.max(0, desired);
+  if (!busy.some(([a, b]) => want < b - 1e-6 && want + duration > a + 1e-6)) return want;
+  let best = null;
+  let prevEnd = 0;
+  const consider = (lo, hi) => { // gap [lo, hi)
+    if (hi - lo < duration - 1e-6) return;
+    const pos = Math.min(Math.max(want, lo), hi - duration);
+    if (best === null || Math.abs(pos - want) < Math.abs(best - want)) best = pos;
+  };
+  for (const [a, b] of busy) { consider(prevEnd, a); prevEnd = Math.max(prevEnd, b); }
+  consider(prevEnd, Infinity);
+  return best ?? prevEnd;
 }
 const trackTypeFor = (clip) => (clip.type === 'audio' ? 'audio' : 'video');
 
@@ -101,20 +118,45 @@ export const useStore = create((set, get) => ({
   },
 
   // ---------- media ----------
+  /** Import files; returns media ids in the same order (existing media are reused, duplicates ignored). */
   async importFiles(paths) {
-    if (!paths || !paths.length) return;
-    set({ importing: get().importing + paths.length });
-    for (const p of paths) {
+    if (!paths || !paths.length) return [];
+    const uniq = [...new Set(paths)];
+    const ids = [];
+    set({ importing: get().importing + uniq.length });
+    for (const p of uniq) {
       try {
-        if (get().project.media.some((m) => m.path === p)) { get().notify('Already imported: ' + p.split(/[\\/]/).pop()); continue; }
-        const info = await api().probe(p);
-        const media = { id: uid('med'), ...info };
-        get().commit((proj) => { proj.media.push(media); });
-        if (info.needsProxy) get().generateProxy(media.id);
+        const existing = get().project.media.find((m) => m.path === p);
+        if (existing) { ids.push(existing.id); continue; }
+        if (inFlight.has(p)) { ids.push(await inFlight.get(p)); continue; } // same file dropped twice at once
+        const job = (async () => {
+          const info = await api().probe(p);
+          const already = get().project.media.find((m) => m.path === p);
+          if (already) return already.id;
+          const media = { id: uid('med'), ...info };
+          get().commit((proj) => { proj.media.push(media); });
+          if (info.needsProxy) get().generateProxy(media.id);
+          if (info.kind === 'video') get().generateStrip(media.id);
+          return media.id;
+        })();
+        inFlight.set(p, job);
+        try { ids.push(await job); } finally { inFlight.delete(p); }
       } catch (e) {
         get().notify(String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error');
       } finally { set({ importing: get().importing - 1 }); }
     }
+    return ids.filter(Boolean);
+  },
+  /** Set fields on a media item without creating an undo step (cache data such as proxies / filmstrips). */
+  patchMediaSilently(mediaId, patch) {
+    const apply = (proj) => { const mm = proj.media.find((x) => x.id === mediaId); if (mm) Object.assign(mm, patch); };
+    const next = clone(get().project); apply(next);
+    set({ project: next, past: get().past.map((p) => { const c = clone(p); apply(c); return c; }) });
+  },
+  async generateStrip(mediaId) {
+    const m = get().project.media.find((x) => x.id === mediaId);
+    if (!m || m.kind !== 'video' || !api().makeStrip) return;
+    try { const st = await api().makeStrip(m.path, m.duration); if (st) get().patchMediaSilently(mediaId, { strip: st }); } catch (_) { /* thumbnails are optional */ }
   },
   async generateProxy(mediaId) {
     const m = get().project.media.find((x) => x.id === mediaId);
@@ -124,9 +166,7 @@ export const useStore = create((set, get) => ({
     try {
       const out = await api().makeProxy(m.path, m.duration, m.hdr || null);
       // proxy path is not part of undo history
-      const update = (proj) => { const mm = proj.media.find((x) => x.id === mediaId); if (mm) mm.proxyPath = out; };
-      const next = clone(get().project); update(next);
-      set({ project: next, past: get().past.map((p) => { const c = clone(p); update(c); return c; }) });
+      get().patchMediaSilently(mediaId, { proxyPath: out });
       get().notify('Optimized media ready: ' + m.name);
     } catch (e) { get().notify('Could not create optimized media for ' + m.name, 'error'); }
     finally { off(); const pr = { ...get().proxy }; delete pr[mediaId]; set({ proxy: pr }); }
@@ -138,6 +178,7 @@ export const useStore = create((set, get) => ({
 
   // ---------- clips ----------
   addMediaToTimeline(mediaId, trackId, start) {
+    if (start !== undefined) return get().placeMedia([mediaId], trackId, start)[0];
     const { project } = get();
     const media = project.media.find((m) => m.id === mediaId);
     if (!media) return;
@@ -249,6 +290,68 @@ export const useStore = create((set, get) => ({
     get().live((p) => { for (const id of ids) { const c = p.clips.find((x) => x.id === id); if (c) resolvePlacement(p, c, ids.filter((x) => x !== id && false)); } });
   },
   resetColor() { get().applyToSelection((c) => { c.color = defaultColor(); }); },
+
+  // ---------- timeline editing ----------
+  trackSize: 'm',
+  setTrackSize(trackSize) { set({ trackSize }); },
+  /**
+   * Place media on the timeline. trackId may be 'new' to create a track of the right type.
+   * The clip goes exactly where asked if free, otherwise into the nearest free slot on that track.
+   * Returns the new clip ids.
+   */
+  placeMedia(items, trackId, start) {
+    const ids = [];
+    get().commit((p) => {
+      let t = start;
+      for (const mediaId of items) {
+        const media = p.media.find((m) => m.id === mediaId); if (!media) continue;
+        const type = media.kind === 'audio' ? 'audio' : 'video';
+        let track = p.tracks.find((x) => x.id === trackId && x.type === type && !x.locked);
+        if (!track) {
+          if (trackId === 'new' || !p.tracks.some((x) => x.type === type)) { track = makeTrack(p, type); if (type === 'video') p.tracks.unshift(track); else p.tracks.push(track); trackId = track.id; }
+          else { const list = p.tracks.filter((x) => x.type === type && !x.locked); track = type === 'video' ? list[list.length - 1] : list[0]; }
+        }
+        const clip = createClip(media, track.id, Math.max(0, t), p);
+        clip.start = freeStart(p, track.id, clip.duration, clip.start, []);
+        p.clips.push(clip); ids.push(clip.id);
+        t = clip.start + clip.duration;
+      }
+    });
+    if (ids.length) set({ selection: ids });
+    return ids;
+  },
+  nudgeSelection(frames) {
+    const sel = get().selection; if (!sel.length) return;
+    const fps = get().project.fps;
+    get().commit((p) => {
+      const clips = p.clips.filter((c) => sel.includes(c.id));
+      const dt = frames / fps;
+      if (clips.some((c) => c.start + dt < -1e-6 || overlaps(p, c, c.trackId, c.start + dt, c.duration, sel))) return false;
+      clips.forEach((c) => { c.start = Math.max(0, c.start + dt); });
+    });
+  },
+  /** Trim the start or end of the selected clips (or the clip under the playhead) to the playhead. */
+  trimToPlayhead(side) {
+    const { project, playhead, selection } = get();
+    let targets = project.clips.filter((c) => (selection.length ? selection.includes(c.id) : true) && playhead > c.start + 0.02 && playhead < c.start + c.duration - 0.02);
+    if (!targets.length) { get().notify('Put the playhead over the clip you want to trim'); return; }
+    get().commit((p) => {
+      for (const t of targets) {
+        const c = p.clips.find((x) => x.id === t.id);
+        const local = playhead - c.start;
+        if (side === 'start') { shiftKeyframes(c, local, c.duration - local); c.in += local * c.speed; c.start = playhead; c.duration -= local; c.transitionIn = null; c.fadeIn = 0; }
+        else { shiftKeyframes(c, 0, local); c.duration = local; c.transitionOut = null; c.fadeOut = 0; }
+      }
+    });
+  },
+  /** Jump the playhead to the previous / next clip boundary. */
+  jumpEdit(dir) {
+    const { project, playhead } = get();
+    const pts = [...new Set(project.clips.flatMap((c) => [c.start, c.start + c.duration]).concat([0]).map((t) => Math.round(t * 1000) / 1000))].sort((a, b) => a - b);
+    const t = dir < 0 ? [...pts].reverse().find((x) => x < playhead - 1e-3) : pts.find((x) => x > playhead + 1e-3);
+    if (t !== undefined) { set({ playing: false }); get().setPlayhead(t); }
+  },
+  selectAllOnTrack(trackId) { set({ selection: get().project.clips.filter((c) => c.trackId === trackId).map((c) => c.id) }); },
 
   // ---------- keyframes ----------
   /** local time of the playhead inside a clip, or null if outside */

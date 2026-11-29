@@ -1,14 +1,19 @@
-import React, { useRef, useState, useEffect, useMemo } from 'react';
-import { useStore, mediaUrl } from '../lib/store.js';
-import { IconButton, Icon } from './ui.jsx';
-import { projectDuration, maxClipDuration, clipEnd, fmtShort } from '../lib/model.js';
+import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
+import { useStore, mediaUrl, freeStart } from '../lib/store.js';
+import { IconButton, Icon, ContextMenu } from './ui.jsx';
+import { projectDuration, maxClipDuration, clipEnd, fmtShort, fmtTime } from '../lib/model.js';
 import { keyframeTimes } from '../lib/animation.js';
 import { isIdentityColor } from '../lib/color.js';
 
 const HEADER_W = 168;
 const RULER_H = 28;
-const TRACK_H = { video: 66, audio: 54 };
+const ZONE_H = 22; // "new track" drop zones above / below the tracks
+const SIZES = { s: { video: 46, audio: 38 }, m: { video: 66, audio: 54 }, l: { video: 104, audio: 76 } };
 const STEPS = [1 / 30, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const EDGE = 48; // auto-scroll band (px)
+
+/** Media being dragged from the bin (dataTransfer can't be read during dragover). */
+export const binDrag = { ids: null };
 
 export default function Timeline() {
   const project = useStore((s) => s.project);
@@ -18,14 +23,31 @@ export default function Timeline() {
   const selection = useStore((s) => s.selection);
   const tool = useStore((s) => s.tool);
   const snapping = useStore((s) => s.snapping);
+  const trackSize = useStore((s) => s.trackSize);
   const st = useStore.getState();
   const scrollRef = useRef(null);
+  const innerRef = useRef(null);
   const [view, setView] = useState({ left: 0, width: 1000 });
   const [snapLine, setSnapLine] = useState(null);
-  const [dropHint, setDropHint] = useState(null);
+  const [ghost, setGhost] = useState(null);       // { trackId|'new-video'|'new-audio', start, width, label, files }
+  const [marquee, setMarquee] = useState(null);   // { x0, y0, x1, y1 } content coords
+  const [tip, setTip] = useState(null);           // { x, y, text } viewport coords
+  const [menu, setMenu] = useState(null);
+  const [dragKind, setDragKind] = useState(null); // highlights zones while dragging
+  const [newZone, setNewZone] = useState(null);   // 'video' | 'audio' zone hovered during a clip move
   const duration = projectDuration(project);
   const totalW = Math.max((duration + 30) * zoom, view.width - HEADER_W);
   const mediaById = useMemo(() => Object.fromEntries(project.media.map((m) => [m.id, m])), [project.media]);
+  const fps = project.fps;
+  const frame = (t) => Math.max(0, Math.round(t * fps) / fps);
+  const H = SIZES[trackSize] || SIZES.m;
+
+  // row layout (content y coordinates, below the ruler)
+  const rows = useMemo(() => {
+    let y = RULER_H + ZONE_H;
+    return project.tracks.map((t) => { const r = { track: t, top: y, h: H[t.type] }; y += r.h; return r; });
+  }, [project.tracks, H]);
+  const rowsBottom = rows.length ? rows[rows.length - 1].top + rows[rows.length - 1].h : RULER_H + ZONE_H;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -35,7 +57,7 @@ export default function Timeline() {
     return () => { el.removeEventListener('scroll', upd); ro.disconnect(); };
   }, []);
 
-  // follow playhead while playing
+  // follow the playhead while playing
   useEffect(() => {
     if (!playing) return;
     const el = scrollRef.current; const x = playhead * zoom;
@@ -43,98 +65,306 @@ export default function Timeline() {
     if (x > el.scrollLeft + visW - 40 || x < el.scrollLeft) el.scrollLeft = Math.max(0, x - 60);
   }, [playhead, playing, zoom]);
 
-  const timeAt = (clientX) => { const r = scrollRef.current.getBoundingClientRect(); return Math.max(0, (clientX - r.left - HEADER_W + scrollRef.current.scrollLeft) / zoom); };
+  // ---------- coordinates ----------
+  const contentPos = (clientX, clientY) => {
+    const r = innerRef.current.getBoundingClientRect();
+    return { x: clientX - r.left - HEADER_W, y: clientY - r.top };
+  };
+  const timeAt = (clientX) => Math.max(0, contentPos(clientX, 0).x / zoom);
+  const rowAt = (clientY) => {
+    const { y } = contentPos(0, clientY);
+    if (y < RULER_H + ZONE_H && y >= RULER_H) return { zone: 'top' };
+    if (y >= rowsBottom) return { zone: 'bottom' };
+    return rows.find((r) => y >= r.top && y < r.top + r.h) || null;
+  };
+  const snapPts = useCallback((exclude) => {
+    const pts = [0, useStore.getState().playhead];
+    for (const c of useStore.getState().project.clips) if (!exclude.includes(c.id)) pts.push(c.start, clipEnd(c));
+    return pts;
+  }, []);
+  const snapTo = (t, pts, px = 8) => {
+    if (!useStore.getState().snapping) return { t, line: null };
+    let best = null;
+    for (const p of pts) { const d = Math.abs(p - t); if (d * zoom < px && (!best || d < best.d)) best = { d, p }; }
+    return best ? { t: best.p, line: best.p } : { t, line: null };
+  };
+
+  // ---------- auto-scroll while dragging near the edges ----------
+  const auto = useRef({ raf: 0, ev: null, fn: null });
+  const startAuto = (fn) => {
+    auto.current.fn = fn;
+    const loop = () => {
+      const a = auto.current; const el = scrollRef.current;
+      if (a.ev && el) {
+        const r = el.getBoundingClientRect();
+        const left = r.left + HEADER_W, right = r.right;
+        let v = 0;
+        if (a.ev.clientX < left + EDGE) v = -Math.ceil((left + EDGE - a.ev.clientX) / 3);
+        else if (a.ev.clientX > right - EDGE) v = Math.ceil((a.ev.clientX - (right - EDGE)) / 3);
+        if (v && !(v < 0 && el.scrollLeft <= 0)) { el.scrollLeft += v; a.fn && a.fn(a.ev); }
+      }
+      a.raf = requestAnimationFrame(loop);
+    };
+    cancelAnimationFrame(auto.current.raf);
+    auto.current.raf = requestAnimationFrame(loop);
+  };
+  const stopAuto = () => { cancelAnimationFrame(auto.current.raf); auto.current = { raf: 0, ev: null, fn: null }; };
+  useEffect(() => () => stopAuto(), []);
 
   // ---------- ruler / playhead scrubbing ----------
   const scrub = (e) => {
+    e.stopPropagation();
     st.setPlaying(false);
     const move = (ev) => {
-      let t = timeAt(ev.clientX);
-      if (useStore.getState().snapping && !ev.shiftKey) { const pts = snapPoints(project, []); const near = pts.find((p) => Math.abs(p - t) * zoom < 6); if (near !== undefined) t = near; }
+      auto.current.ev = ev;
+      let t = frame(timeAt(ev.clientX));
+      if (!ev.shiftKey) t = snapTo(t, snapPts([]), 6).t;
       st.setPlayhead(t);
+      setTip({ x: ev.clientX, y: scrollRef.current.getBoundingClientRect().top + 4, text: fmtTime(t, fps) });
     };
-    move(e);
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+    move(e); startAuto(move);
+    const up = () => { stopAuto(); setTip(null); window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   };
 
-  // ---------- clip drag / trim ----------
+  // ---------- clip move / trim ----------
   const onClipPointerDown = (e, clip, mode) => {
     e.stopPropagation();
+    if (e.button === 2) return;
     if (e.button !== 0) return;
-    const track = project.tracks.find((t) => t.id === clip.trackId);
-    if (tool === 'blade' && mode === 'move') { st.splitAt(timeAt(e.clientX), [clip.id]); return; }
-    let sel = selection;
-    if (e.ctrlKey || e.metaKey || e.shiftKey) { sel = selection.includes(clip.id) ? selection.filter((x) => x !== clip.id) : [...selection, clip.id]; st.select(sel); return; }
-    if (!selection.includes(clip.id)) { sel = [clip.id]; st.select(sel); }
+    setMenu(null);
+    const proj = useStore.getState().project;
+    const track = proj.tracks.find((t) => t.id === clip.trackId);
+    if (tool === 'blade' && mode === 'move') { st.splitAt(frame(timeAt(e.clientX)), [clip.id]); return; }
+    let sel = useStore.getState().selection;
+    if (e.ctrlKey || e.metaKey) { st.select(sel.includes(clip.id) ? sel.filter((x) => x !== clip.id) : [...sel, clip.id]); return; }
+    if (e.shiftKey) { st.select([...new Set([...sel, clip.id])]); return; }
+    if (!sel.includes(clip.id) || mode !== 'move') { sel = [clip.id]; st.select(sel); }
     if (track?.locked) return;
     const startX = e.clientX, startY = e.clientY;
-    const orig = Object.fromEntries(project.clips.filter((c) => sel.includes(c.id)).map((c) => [c.id, { start: c.start, duration: c.duration, in: c.in, trackId: c.trackId, keyframes: c.keyframes ? JSON.parse(JSON.stringify(c.keyframes)) : null }]));
+    const orig = Object.fromEntries(proj.clips.filter((c) => sel.includes(c.id)).map((c) => [c.id, { start: c.start, duration: c.duration, in: c.in, trackId: c.trackId, keyframes: c.keyframes ? JSON.parse(JSON.stringify(c.keyframes)) : null }]));
     const o = orig[clip.id];
     const m = mediaById[clip.mediaId];
-    let began = false;
-    const pts = snapPoints(project, sel, useStore.getState().playhead);
-    const snap = (t) => {
-      if (!useStore.getState().snapping) return { t, line: null };
-      let best = null;
-      for (const p of pts) { const d = Math.abs(p - t); if (d * zoom < 8 && (!best || d < best.d)) best = { d, p }; }
-      return best ? { t: best.p, line: best.p } : { t, line: null };
-    };
+    const typeOf = (c) => (c.type === 'audio' ? 'audio' : 'video');
+    const typeTracks = (type) => proj.tracks.filter((t) => t.type === type);
+    const originRowIdx = typeTracks(typeOf(clip)).findIndex((t) => t.id === clip.trackId);
+    const others = proj.clips.filter((c) => !sel.includes(c.id));
+    const sameTrack = others.filter((c) => c.trackId === clip.trackId).sort((a, b) => a.start - b.start);
+    const prevEnd = sameTrack.filter((c) => c.start + c.duration <= o.start + 1e-6).reduce((mx, c) => Math.max(mx, c.start + c.duration), 0);
+    const nextStart = sameTrack.filter((c) => c.start >= o.start + o.duration - 1e-6).reduce((mn, c) => Math.min(mn, c.start), Infinity);
+    const pts = snapPts(sel);
+    let began = false, last = { dt: 0, delta: 0, target: null };
+    const rippleAtStart = e.altKey; // Alt held when grabbing the edge = ripple for the whole drag
     const move = (ev) => {
+      auto.current.ev = ev;
       const dx = ev.clientX - startX;
-      if (!began) { if (Math.abs(dx) < 3 && Math.abs(ev.clientY - startY) < 4) return; began = true; st.beginLive(); }
-      let dt = dx / zoom;
+      if (!began) { if (Math.abs(dx) < 3 && Math.abs(ev.clientY - startY) < 4) return; began = true; st.beginLive(); setDragKind(mode); }
+      const rawDt = (timeAt(ev.clientX) - timeAt(startX));
       let line = null;
       if (mode === 'move') {
-        // snap the dragged clip's start or end
-        const s1 = snap(o.start + dt), s2 = snap(o.start + o.duration + dt);
-        if (s1.line !== null && (s2.line === null || Math.abs(s1.t - (o.start + dt)) <= Math.abs(s2.t - (o.start + o.duration + dt)))) { dt = s1.t - o.start; line = s1.line; }
-        else if (s2.line !== null) { dt = s2.t - o.start - o.duration; line = s2.line; }
-        const minStart = Math.min(...Object.values(orig).map((x) => x.start));
-        dt = Math.max(dt, -minStart);
-        // vertical: find lane under pointer (single selection only)
-        let targetTrack = null;
-        if (sel.length === 1) {
-          const lane = document.elementsFromPoint(ev.clientX, ev.clientY).find((el) => el.dataset && el.dataset.trackId);
-          if (lane) { const tt = project.tracks.find((t) => t.id === lane.dataset.trackId); if (tt && tt.type === (clip.type === 'audio' ? 'audio' : 'video') && !tt.locked) targetTrack = tt.id; }
+        // snap the dragged clip's start or end; frame accurate
+        let cand = o.start + rawDt;
+        const s1 = snapTo(cand, pts), s2 = snapTo(cand + o.duration, pts);
+        if (s1.line !== null && (s2.line === null || Math.abs(s1.t - cand) <= Math.abs(s2.t - cand - o.duration))) { cand = s1.t; line = s1.line; }
+        else if (s2.line !== null) { cand = s2.t - o.duration; line = s2.line; }
+        else cand = frame(cand);
+        let dt = cand - o.start;
+        dt = Math.max(dt, -Math.min(...Object.values(orig).map((x) => x.start)));
+        // vertical: rows of the same type
+        const row = rowAt(ev.clientY);
+        let delta = 0, toNew = null;
+        if (row && row.track && row.track.type === typeOf(clip)) delta = typeTracks(typeOf(clip)).findIndex((t) => t.id === row.track.id) - originRowIdx;
+        else if (row && row.zone && sel.length === 1) toNew = row.zone === 'top' ? (typeOf(clip) === 'video' ? 'video' : null) : (typeOf(clip) === 'audio' ? 'audio' : null);
+        else if (row && row.track) delta = last.delta;
+        setNewZone(toNew);
+        const p = useStore.getState().project;
+        // resolve target tracks
+        const targets = {};
+        let ok = true;
+        for (const c of p.clips) if (orig[c.id]) {
+          const list = typeTracks(typeOf(c)); const idx = list.findIndex((t) => t.id === orig[c.id].trackId) + (toNew ? 0 : delta);
+          if (idx < 0 || idx >= list.length || list[idx].locked) { ok = false; break; }
+          targets[c.id] = list[idx].id;
         }
-        st.live((p) => { for (const c of p.clips) if (orig[c.id]) { c.start = orig[c.id].start + dt; if (targetTrack && c.id === clip.id) c.trackId = targetTrack; } });
+        if (!ok) { delta = last.delta; for (const c of p.clips) if (orig[c.id]) { const list = typeTracks(typeOf(c)); targets[c.id] = list[list.findIndex((t) => t.id === orig[c.id].trackId) + delta].id; } }
+        if (sel.length === 1 && !toNew) {
+          // single clip: slide into the nearest free slot on the target track
+          const start = freeStart(p, targets[clip.id], o.duration, o.start + dt, sel);
+          if (Math.abs(start - (o.start + dt)) > 1e-6) line = null;
+          dt = start - o.start;
+        } else if (!toNew) {
+          const free = Object.keys(orig).every((id) => !p.clips.some((c) => !orig[c.id] && c.trackId === targets[id] && c.start < orig[id].start + dt + orig[id].duration - 1e-6 && c.start + c.duration > orig[id].start + dt + 1e-6));
+          if (!free) { dt = last.dt; delta = last.delta; for (const id of Object.keys(orig)) { const c = p.clips.find((x) => x.id === id); targets[id] = last.targets ? last.targets[id] : c.trackId; } line = null; }
+        }
+        last = { dt, delta, targets, toNew };
+        st.live((pp) => { for (const c of pp.clips) if (orig[c.id]) { c.start = orig[c.id].start + dt; if (!toNew) c.trackId = targets[c.id]; } });
+        const ns = o.start + dt;
+        setTip({ x: ev.clientX, y: ev.clientY, text: `${fmtTime(ns, fps)}  ${dt >= 0 ? '+' : '−'}${fmtShort(Math.abs(dt))}${toNew ? ' · new track' : ''}` });
       } else if (mode === 'trim-l') {
-        const minStart = m && clip.type !== 'image' ? o.start - o.in / clip.speed : 0;
-        let ns = Math.min(o.start + o.duration - 0.05, Math.max(Math.max(0, minStart), o.start + dt));
-        const s = snap(ns); if (s.line !== null && s.t < o.start + o.duration - 0.05 && s.t >= minStart) { ns = s.t; line = s.line; }
+        const ripple = rippleAtStart || ev.altKey;
+        const srcMin = m && clip.type !== 'image' && clip.type !== 'text' ? o.start - o.in / clip.speed : -Infinity;
+        const lo = Math.max(0, srcMin, ripple ? -Infinity : prevEnd);
+        let ns = Math.min(o.start + o.duration - 1 / fps, Math.max(lo, o.start + rawDt));
+        const s = snapTo(ns, pts); if (s.line !== null && s.t >= lo && s.t < o.start + o.duration - 1 / fps) { ns = s.t; line = s.line; } else ns = Math.max(lo, frame(ns));
         const d = ns - o.start;
-        st.live((p) => { const c = p.clips.find((x) => x.id === clip.id); c.start = ns; c.duration = o.duration - d; c.in = Math.max(0, o.in + d * c.speed); if (o.keyframes) { c.keyframes = {}; for (const [k, list] of Object.entries(o.keyframes)) c.keyframes[k] = list.map((kf) => ({ ...kf, t: kf.t - d })); } });
+        st.live((p) => {
+          const c = p.clips.find((x) => x.id === clip.id);
+          c.duration = o.duration - d; c.in = Math.max(0, o.in + d * c.speed);
+          for (const x of p.clips) if (x.id !== c.id && x.trackId === c.trackId) { const base = useStore.getState().dragBase.clips.find((b) => b.id === x.id); if (base && base.start >= o.start + o.duration - 1e-6) x.start = ripple ? Math.max(0, base.start - d) : base.start; }
+          c.start = ripple ? o.start : ns;
+          if (o.keyframes) { c.keyframes = {}; for (const [k, list] of Object.entries(o.keyframes)) c.keyframes[k] = list.map((kf) => ({ ...kf, t: kf.t - d })); }
+        });
+        setTip({ x: ev.clientX, y: ev.clientY, text: `In ${d >= 0 ? '+' : '−'}${fmtShort(Math.abs(d))} · ${fmtShort(o.duration - d)}${ripple ? ' · ripple' : ''}` });
       } else if (mode === 'trim-r') {
+        const ripple = rippleAtStart || ev.altKey;
         const maxD = maxClipDuration({ ...clip, in: o.in }, m);
-        let ne = Math.max(o.start + 0.05, Math.min(o.start + maxD, o.start + o.duration + dt));
-        const s = snap(ne); if (s.line !== null && s.t > o.start + 0.05 && s.t <= o.start + maxD) { ne = s.t; line = s.line; }
-        st.live((p) => { const c = p.clips.find((x) => x.id === clip.id); c.duration = ne - o.start; });
+        const hi = Math.min(o.start + maxD, ripple ? Infinity : nextStart);
+        let ne = Math.max(o.start + 1 / fps, Math.min(hi, o.start + o.duration + rawDt));
+        const s = snapTo(ne, pts); if (s.line !== null && s.t > o.start && s.t <= hi) { ne = s.t; line = s.line; } else ne = Math.min(hi, frame(ne));
+        const d = ne - (o.start + o.duration);
+        st.live((p) => {
+          const c = p.clips.find((x) => x.id === clip.id); c.duration = ne - o.start;
+          for (const x of p.clips) if (x.id !== c.id && x.trackId === c.trackId) { const base = useStore.getState().dragBase.clips.find((b) => b.id === x.id); if (base && base.start >= o.start + o.duration - 1e-6) x.start = ripple ? Math.max(0, base.start + d) : base.start; }
+        });
+        setTip({ x: ev.clientX, y: ev.clientY, text: `Out ${d >= 0 ? '+' : '−'}${fmtShort(Math.abs(d))} · ${fmtShort(ne - o.start)}${ripple ? ' · ripple' : ''}${ne >= o.start + maxD - 1e-3 && maxD < Infinity ? ' · end of media' : ''}` });
       }
       setSnapLine(line);
     };
     const up = () => {
+      stopAuto();
       window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
-      setSnapLine(null);
-      if (began) { st.resolveAfterMove(sel); st.endLive(); }
+      setSnapLine(null); setTip(null); setDragKind(null); setNewZone(null);
+      if (!began) return;
+      if (mode === 'move' && last.toNew) {
+        st.live((p) => {
+          const n = p.tracks.filter((t) => t.type === last.toNew).length + 1;
+          const t = { id: 'trk_' + Math.random().toString(36).slice(2, 10), type: last.toNew, name: (last.toNew === 'video' ? 'V' : 'A') + n, muted: false, hidden: false, locked: false, solo: false, volume: 1, pan: 0 };
+          if (last.toNew === 'video') p.tracks.unshift(t); else p.tracks.push(t);
+          const c = p.clips.find((x) => x.id === clip.id); c.trackId = t.id;
+        });
+      }
+      st.endLive();
     };
+    startAuto(move);
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   };
 
-  // ---------- drop from media bin ----------
-  const onLaneDragOver = (e, track) => {
-    if (!e.dataTransfer.types.includes('application/x-lumacut-media')) return;
-    e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
-    setDropHint({ trackId: track.id, t: timeAt(e.clientX) });
+  // ---------- background: click = move playhead, drag = marquee select ----------
+  const onBackgroundDown = (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.clip, .track-head, .tl-ruler, .ph-head')) return;
+    setMenu(null);
+    const p0 = contentPos(e.clientX, e.clientY);
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const base = additive ? useStore.getState().selection : [];
+    let moved = false;
+    const move = (ev) => {
+      auto.current.ev = ev;
+      const p1 = contentPos(ev.clientX, ev.clientY);
+      if (!moved && Math.hypot(p1.x - p0.x, p1.y - p0.y) < 4) return;
+      moved = true;
+      const r = { x0: Math.min(p0.x, p1.x), x1: Math.max(p0.x, p1.x), y0: Math.min(p0.y, p1.y), y1: Math.max(p0.y, p1.y) };
+      setMarquee(r);
+      const t0 = r.x0 / zoom, t1 = r.x1 / zoom;
+      const hit = useStore.getState().project.clips.filter((c) => {
+        const row = rows.find((rw) => rw.track.id === c.trackId); if (!row) return false;
+        return c.start < t1 && c.start + c.duration > t0 && row.top < r.y1 && row.top + row.h > r.y0;
+      }).map((c) => c.id);
+      st.select([...new Set([...base, ...hit])]);
+    };
+    const up = (ev) => {
+      stopAuto();
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      setMarquee(null);
+      if (!moved) { if (!additive) st.select([]); st.setPlaying(false); st.setPlayhead(frame(timeAt(ev.clientX))); }
+    };
+    startAuto(move);
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   };
-  const onLaneDrop = (e, track) => {
-    const id = e.dataTransfer.getData('application/x-lumacut-media');
-    setDropHint(null);
-    if (!id) return;
-    e.preventDefault();
-    let t = timeAt(e.clientX);
-    if (snapping) { const pts = snapPoints(project, []); const near = pts.find((p) => Math.abs(p - t) * zoom < 10); if (near !== undefined) t = near; }
-    st.addMediaToTimeline(id, track.id, t);
+
+  // ---------- drag & drop from the media bin / Explorer ----------
+  const ghostFor = (e) => {
+    const isFiles = e.dataTransfer.types.includes('Files') && !binDrag.ids;
+    const ids = binDrag.ids || [];
+    if (!isFiles && !ids.length) return null;
+    const items = ids.map((id) => mediaById[id]).filter(Boolean);
+    const type = items.length ? (items[0].kind === 'audio' ? 'audio' : 'video') : null;
+    const row = rowAt(e.clientY);
+    let t = frame(timeAt(e.clientX));
+    if (snapping) { const s = snapTo(t, snapPts([]), 10); t = s.t; }
+    let trackId;
+    if (row && row.zone) trackId = 'new';
+    else if (row && row.track && (!type || row.track.type === type) && !row.track.locked) trackId = row.track.id;
+    else {
+      const list = project.tracks.filter((x) => x.type === (type || 'video') && !x.locked);
+      trackId = list.length ? (type === 'audio' ? list[0].id : list[list.length - 1].id) : 'new';
+    }
+    const durOf = (m) => (m.kind === 'image' ? 5 : m.duration);
+    const width = items.reduce((a, m) => a + durOf(m), 0);
+    const start = trackId === 'new' || isFiles ? t : freeStart(project, trackId, durOf(items[0]), t, []);
+    const zone = row && row.zone ? row.zone : null;
+    return { trackId, start, width, files: isFiles, zone, type, label: isFiles ? 'Import and place here' : items.length > 1 ? `${items.length} clips` : items[0]?.name };
+  };
+  const onDragOver = (e) => {
+    const g = ghostFor(e);
+    if (!g) return;
+    e.preventDefault(); e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    auto.current.ev = e; if (!auto.current.raf) startAuto(() => {});
+    setGhost(g);
+  };
+  const onDragLeave = (e) => { if (!scrollRef.current.contains(e.relatedTarget)) { setGhost(null); stopAuto(); } };
+  const onDrop = async (e) => {
+    const g = ghostFor(e);
+    setGhost(null); stopAuto();
+    if (!g) return;
+    e.preventDefault(); e.stopPropagation();
+    if (g.files) {
+      const paths = Array.from(e.dataTransfer.files || []).map((f) => window.lumacut.pathForFile(f)).filter(Boolean);
+      const ids = await st.importFiles(paths);
+      if (ids.length) st.placeMedia(ids, g.trackId, g.start);
+    } else {
+      st.placeMedia(binDrag.ids, g.trackId, g.start);
+    }
+    binDrag.ids = null;
+  };
+
+  // ---------- context menu ----------
+  const openMenu = (e, clip) => {
+    e.preventDefault(); e.stopPropagation();
+    const t = frame(timeAt(e.clientX));
+    const row = rowAt(e.clientY);
+    if (clip) {
+      if (!useStore.getState().selection.includes(clip.id)) st.select([clip.id]);
+      const n = useStore.getState().selection.length;
+      setMenu({ x: e.clientX, y: e.clientY, items: [
+        { label: 'Split at playhead', key: 'S', action: () => st.splitAt(useStore.getState().playhead) },
+        { label: 'Split here', action: () => st.splitAt(t, [clip.id]) },
+        { label: 'Trim start to playhead', key: '[', action: () => st.trimToPlayhead('start') },
+        { label: 'Trim end to playhead', key: ']', action: () => st.trimToPlayhead('end') },
+        null,
+        { label: n > 1 ? `Copy ${n} clips` : 'Copy', key: 'Ctrl+C', action: () => st.copySelection() },
+        { label: 'Duplicate', key: 'Ctrl+D', action: () => st.duplicateSelection() },
+        null,
+        ...(clip.type !== 'text' && clip.type !== 'image' ? [{ label: 'Speed', sub: [0.25, 0.5, 1, 1.5, 2, 4].map((v) => ({ label: `${v}×`, checked: Math.abs(clip.speed - v) < 0.01, action: () => st.applyToSelection((c, p) => { if (c.type !== 'video' && c.type !== 'audio') return; const m = p.media.find((x) => x.id === c.mediaId); const src = c.duration * c.speed; c.speed = v; c.duration = Math.min(src / v, maxClipDuration(c, m)); }) })) }] : []),
+        ...(clip.type !== 'audio' ? [{ label: 'Reset transform', action: () => st.applyToSelection((c) => { if (c.transform) { c.transform = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }; } }) }] : []),
+        ...(clip.color ? [{ label: 'Reset color', action: () => st.resetColor() }] : []),
+        null,
+        { label: 'Delete', key: 'Del', danger: true, action: () => st.deleteSelection(false) },
+        { label: 'Ripple delete', key: 'Shift+Del', danger: true, action: () => st.deleteSelection(true) },
+      ] });
+    } else {
+      const track = row && row.track;
+      setMenu({ x: e.clientX, y: e.clientY, items: [
+        { label: 'Paste here', key: 'Ctrl+V', disabled: !useStore.getState().clipboard, action: () => { st.setPlayhead(t); st.paste(); } },
+        { label: 'Move playhead here', action: () => st.setPlayhead(t) },
+        ...(track ? [{ label: `Select all on ${track.name}`, action: () => st.selectAllOnTrack(track.id) }] : []),
+        null,
+        { label: 'Add video track', action: () => st.addTrack('video') },
+        { label: 'Add audio track', action: () => st.addTrack('audio') },
+        ...(track ? [{ label: `Delete track ${track.name}`, danger: true, action: () => { if (!project.clips.some((c) => c.trackId === track.id) || confirm('Delete this track and its clips?')) st.removeTrack(track.id); } }] : []),
+      ] });
+    }
   };
 
   const onWheel = (e) => {
@@ -144,18 +374,29 @@ export default function Timeline() {
       const nz = Math.max(4, Math.min(800, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
       st.setZoom(nz);
       requestAnimationFrame(() => { el.scrollLeft = Math.max(0, t * nz - (e.clientX - el.getBoundingClientRect().left - HEADER_W)); });
-    }
+    } else if (e.altKey) { e.preventDefault(); scrollRef.current.scrollLeft += e.deltaY; }
   };
   useEffect(() => { const el = scrollRef.current; el.addEventListener('wheel', onWheel, { passive: false }); return () => el.removeEventListener('wheel', onWheel); });
-
+  // zoom buttons/keys keep the playhead in place
+  const zoomBy = (k) => {
+    const el = scrollRef.current; const ph = useStore.getState().playhead;
+    const offset = ph * zoom - el.scrollLeft;
+    const nz = Math.max(4, Math.min(800, zoom * k));
+    st.setZoom(nz);
+    requestAnimationFrame(() => { el.scrollLeft = Math.max(0, ph * nz - offset); });
+  };
+  useEffect(() => { const h = (e) => zoomBy(e.detail); window.addEventListener('lumacut:zoom', h); return () => window.removeEventListener('lumacut:zoom', h); });
+  useEffect(() => { const h = () => fit(); window.addEventListener('lumacut:fit', h); return () => window.removeEventListener('lumacut:fit', h); });
   const fit = () => { const w = scrollRef.current.clientWidth - HEADER_W - 40; st.setZoom(duration > 0 ? w / duration : 80); scrollRef.current.scrollLeft = 0; };
 
-  // ruler ticks for visible range
+  // ruler ticks for the visible range
   const step = STEPS.find((s) => s * zoom >= 70) || 600;
   const t0 = Math.floor(Math.max(0, view.left / zoom) / step) * step;
   const t1 = (view.left + view.width) / zoom;
   const ticks = [];
   for (let t = t0; t <= t1 + step; t += step) ticks.push(t);
+  const minor = step / 5;
+  const dragging = !!(dragKind || ghost);
 
   return (
     <section className="timeline">
@@ -164,80 +405,103 @@ export default function Timeline() {
         <IconButton icon="cut" title="Blade tool (B) — click a clip to cut" active={tool === 'blade'} onClick={() => st.setTool('blade')} />
         <span className="sep" />
         <IconButton icon="cut" label="Split" title="Split at playhead (S)" onClick={() => st.splitAt(playhead)} />
-        <IconButton icon="trash" title="Delete (Del)" onClick={() => st.deleteSelection()} disabled={!selection.length} />
+        <IconButton icon="trash" title="Delete (Del) · Ripple delete (Shift+Del)" onClick={() => st.deleteSelection()} disabled={!selection.length} />
         <IconButton icon="dup" title="Duplicate (Ctrl+D)" onClick={() => st.duplicateSelection()} disabled={!selection.length} />
         <span className="sep" />
-        <IconButton icon="magnet" title="Snapping" active={snapping} onClick={st.toggleSnapping} />
+        <IconButton icon="magnet" title="Snapping (N)" active={snapping} onClick={st.toggleSnapping} />
         <span className="sep" />
         <IconButton icon="plus" label="Video track" title="Add video track" onClick={() => st.addTrack('video')} />
         <IconButton icon="plus" label="Audio track" title="Add audio track" onClick={() => st.addTrack('audio')} />
         <div className="spacer" />
+        {selection.length > 1 && <span className="tl-dur">{selection.length} clips selected</span>}
         <span className="tl-dur">Duration {fmtShort(duration)}</span>
-        <IconButton icon="zoomout" title="Zoom out (−)" onClick={() => st.setZoom(zoom / 1.3)} />
+        <div className="seg small" title="Track height">{['s', 'm', 'l'].map((k) => <button key={k} className={trackSize === k ? 'active' : ''} onClick={() => st.setTrackSize(k)}>{k.toUpperCase()}</button>)}</div>
+        <IconButton icon="zoomout" title="Zoom out (−)" onClick={() => zoomBy(1 / 1.3)} />
         <input className="zoom-slider" type="range" min="0" max="1" step="0.001" value={Math.log(zoom / 4) / Math.log(200)} onChange={(e) => st.setZoom(4 * Math.pow(200, +e.target.value))} aria-label="Timeline zoom" />
-        <IconButton icon="zoomin" title="Zoom in (+)" onClick={() => st.setZoom(zoom * 1.3)} />
-        <IconButton icon="fit" title="Zoom to fit" onClick={fit} />
+        <IconButton icon="zoomin" title="Zoom in (+)" onClick={() => zoomBy(1.3)} />
+        <IconButton icon="fit" title="Zoom to fit (Shift+Z)" onClick={fit} />
       </div>
-      <div className={'tl-scroll ' + (tool === 'blade' ? 'blade' : '')} ref={scrollRef} onPointerDown={(e) => { if (e.target === e.currentTarget || e.target.classList.contains('lane')) st.select([]); }}>
-        <div className="tl-inner" style={{ width: totalW + HEADER_W }}>
+      <div className={'tl-scroll ' + (tool === 'blade' ? 'blade ' : '') + (dragKind === 'move' ? 'moving' : '')} ref={scrollRef}
+        onPointerDown={onBackgroundDown} onContextMenu={(e) => openMenu(e, null)}
+        onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+        <div className="tl-inner" ref={innerRef} style={{ width: totalW + HEADER_W }}>
           <div className="tl-ruler-row" style={{ height: RULER_H }}>
-            <div className="tl-corner" style={{ width: HEADER_W }} />
+            <div className="tl-corner" style={{ width: HEADER_W }}>{fmtTime(playhead, fps)}</div>
             <div className="tl-ruler" style={{ width: totalW }} onPointerDown={scrub}>
               {ticks.map((t) => (
-                <div key={t.toFixed(4)} className="tick" style={{ left: t * zoom }}><span>{fmtRuler(t, step)}</span></div>
+                <React.Fragment key={t.toFixed(4)}>
+                  <div className="tick" style={{ left: t * zoom }}><span>{fmtRuler(t, step)}</span></div>
+                  {[1, 2, 3, 4].map((k) => <div key={k} className="tick minor" style={{ left: (t + k * minor) * zoom }} />)}
+                </React.Fragment>
               ))}
             </div>
           </div>
+          <NewZone side="top" active={dragging} hot={newZone === 'video' || (ghost && ghost.zone === 'top')} width={totalW} label="Drop here to add a new video track" />
           {project.tracks.map((track) => (
-            <div key={track.id} className={`track ${track.type} ${track.hidden || track.muted ? 'off' : ''}`} style={{ height: TRACK_H[track.type] }}>
-              <div className="track-head" style={{ width: HEADER_W }}>
-                <span className={'tname ' + track.type}>{track.name}</span>
+            <div key={track.id} className={`track ${track.type} ${track.hidden || track.muted ? 'off' : ''} ${ghost && ghost.trackId === track.id ? 'drop-target' : ''}`} style={{ height: H[track.type] }}>
+              <div className="track-head" style={{ width: HEADER_W }} onContextMenu={(e) => openMenu(e, null)}>
+                <span className={'tname ' + track.type} title={track.name}>{track.name}</span>
                 <div className="thead-btns">
                   {track.type === 'video' && <IconButton icon={track.hidden ? 'eyeoff' : 'eye'} title={track.hidden ? 'Show track' : 'Hide track'} active={track.hidden} onClick={() => st.toggleTrack(track.id, 'hidden')} size={14} />}
                   <IconButton icon={track.muted ? 'mute' : 'speaker'} title={track.muted ? 'Unmute' : 'Mute'} active={track.muted} onClick={() => st.toggleTrack(track.id, 'muted')} size={14} />
                   <IconButton icon={track.locked ? 'lock' : 'unlock'} title={track.locked ? 'Unlock' : 'Lock'} active={track.locked} onClick={() => st.toggleTrack(track.id, 'locked')} size={14} />
-                  <IconButton icon="close" title="Delete track" onClick={() => { if (!project.clips.some((c) => c.trackId === track.id) || confirm('Delete this track and its clips?')) st.removeTrack(track.id); }} size={13} />
                 </div>
               </div>
-              <div className={'lane ' + (track.locked ? 'locked' : '')} data-track-id={track.id} style={{ width: totalW }}
-                onDragOver={(e) => onLaneDragOver(e, track)} onDragLeave={() => setDropHint(null)} onDrop={(e) => onLaneDrop(e, track)}>
+              <div className={'lane ' + (track.locked ? 'locked' : '')} data-track-id={track.id} style={{ width: totalW }}>
                 {project.clips.filter((c) => c.trackId === track.id).map((c) => (
-                  <Clip key={c.id} clip={c} media={mediaById[c.mediaId]} zoom={zoom} selected={selection.includes(c.id)} onPointerDown={onClipPointerDown} onKeyframe={(t) => { st.setPlaying(false); st.setPlayhead(c.start + t); st.select([c.id]); }} />
+                  <Clip key={c.id} clip={c} media={mediaById[c.mediaId]} zoom={zoom} height={H[track.type]} selected={selection.includes(c.id)}
+                    onPointerDown={onClipPointerDown} onContextMenu={openMenu} onKeyframe={(t) => { st.setPlaying(false); st.setPlayhead(c.start + t); st.select([c.id]); }} />
                 ))}
-                {dropHint && dropHint.trackId === track.id && <div className="drop-hint" style={{ left: dropHint.t * zoom }} />}
+                {ghost && ghost.trackId === track.id && <Ghost g={ghost} zoom={zoom} />}
               </div>
             </div>
           ))}
+          <NewZone side="bottom" active={dragging} hot={newZone === 'audio' || (ghost && ghost.zone === 'bottom')} width={totalW} label="Drop here to add a new track" />
           <div className="tl-filler" />
           <div className="playhead" style={{ left: HEADER_W + playhead * zoom }}>
-            <div className="ph-head" onPointerDown={scrub} />
+            <div className="ph-head" onPointerDown={scrub} title={fmtTime(playhead, fps)} />
           </div>
           {snapLine !== null && <div className="snap-line" style={{ left: HEADER_W + snapLine * zoom }} />}
+          {marquee && <div className="marquee" style={{ left: HEADER_W + marquee.x0, top: marquee.y0, width: marquee.x1 - marquee.x0, height: marquee.y1 - marquee.y0 }} />}
+          {ghost && ghost.trackId === 'new' && <div className="ghost-new" style={{ left: HEADER_W + ghost.start * zoom, top: ghost.zone === 'top' ? RULER_H : rowsBottom, width: Math.max(4, ghost.width * zoom) }}>{ghost.label}</div>}
         </div>
       </div>
+      {tip && <div className="drag-tip" style={{ left: tip.x + 14, top: tip.y + 14 }}>{tip.text}</div>}
+      {menu && <ContextMenu {...menu} onClose={() => setMenu(null)} />}
     </section>
   );
 }
 
-function snapPoints(project, excludeIds, playhead) {
-  const pts = [0];
-  if (playhead !== undefined) pts.push(playhead); else pts.push(useStore.getState().playhead);
-  for (const c of project.clips) if (!excludeIds.includes(c.id)) pts.push(c.start, clipEnd(c));
-  return pts;
+function NewZone({ side, active, hot, width, label }) {
+  return <div className={`new-zone ${side} ${active ? 'active' : ''} ${hot ? 'hot' : ''}`} style={{ height: ZONE_H }}><div className="nz-head" style={{ width: HEADER_W }} /><div className="nz-lane" style={{ width }}>{active && <span>{label}</span>}</div></div>;
 }
+function Ghost({ g, zoom }) {
+  return <div className={'ghost ' + (g.files ? 'files' : '')} style={{ left: g.start * zoom, width: g.files ? 3 : Math.max(4, g.width * zoom) }}>{!g.files && <span>{g.label}</span>}{g.files && <em>{g.label}</em>}</div>;
+}
+
 function fmtRuler(t, step) {
   const m = Math.floor(t / 60), s = t - m * 60;
   if (step < 1) return `${m}:${s.toFixed(step < 0.1 ? 2 : 1).padStart(step < 0.1 ? 5 : 4, '0')}`;
   return `${m}:${String(Math.round(s)).padStart(2, '0')}`;
 }
 
-const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDown, onKeyframe }) {
+const Clip = React.memo(function Clip({ clip, media, zoom, height, selected, onPointerDown, onContextMenu, onKeyframe }) {
   const left = clip.start * zoom, width = Math.max(4, clip.duration * zoom);
-  const style = { left, width };
-  let bg = null;
-  if ((clip.type === 'video' || clip.type === 'image') && media?.thumb) {
-    const h = TRACK_H.video - 22; const tw = h * ((media.width || 16) / (media.height || 9));
-    bg = { backgroundImage: `url("${mediaUrl(media.thumb)}")`, backgroundSize: `${tw}px ${h}px` };
+  const thumbH = Math.max(10, height - 22);
+  let tiles = null, bg = null;
+  if (clip.type === 'video' && media?.strip) {
+    const tw = thumbH * ((media.width || 16) / (media.height || 9));
+    const n = Math.min(300, Math.ceil(width / tw));
+    const sprite = mediaUrl(media.strip.path), count = media.strip.count;
+    tiles = Array.from({ length: n }, (_, i) => {
+      const tl = (i * tw + tw / 2) / zoom;
+      const srcT = clip.in + tl * clip.speed;
+      const idx = Math.max(0, Math.min(count - 1, Math.floor((srcT / Math.max(0.001, media.duration)) * count)));
+      return <div key={i} className="tile" style={{ left: i * tw, width: tw, backgroundImage: `url("${sprite}")`, backgroundSize: `${count * tw}px ${thumbH}px`, backgroundPosition: `${-idx * tw}px 0` }} />;
+    });
+  } else if ((clip.type === 'video' || clip.type === 'image') && media?.thumb) {
+    const tw = thumbH * ((media.width || 16) / (media.height || 9));
+    bg = { backgroundImage: `url("${mediaUrl(media.thumb)}")`, backgroundSize: `${tw}px ${thumbH}px` };
   }
   let wave = null;
   if (media?.wave && media.duration > 0 && (clip.type === 'audio' || clip.type === 'video')) {
@@ -246,13 +510,15 @@ const Clip = React.memo(function Clip({ clip, media, zoom, selected, onPointerDo
   }
   const hasFx = (clip.color && (!isIdentityColor(clip.color) || clip.color.blur > 0)) || (clip.mask && clip.mask.type && clip.mask.type !== 'none');
   return (
-    <div className={`clip ${clip.type} ${selected ? 'selected' : ''}`} style={style} onPointerDown={(e) => onPointerDown(e, clip, 'move')} title={`${clip.name}\n${fmtShort(clip.start)} → ${fmtShort(clip.start + clip.duration)}${clip.speed !== 1 ? `\nSpeed ${clip.speed}×` : ''}`}>
+    <div className={`clip ${clip.type} ${selected ? 'selected' : ''}`} style={{ left, width }} onPointerDown={(e) => onPointerDown(e, clip, 'move')} onContextMenu={(e) => onContextMenu(e, clip)}
+      title={`${clip.name}\n${fmtShort(clip.start)} → ${fmtShort(clip.start + clip.duration)} (${fmtShort(clip.duration)})${clip.speed !== 1 ? `\nSpeed ${clip.speed}×` : ''}\nDrag edges to trim · Alt+drag = ripple trim · right-click for more`}>
       <div className="clip-label">
         {clip.type === 'text' && <Icon name={clip.caption ? 'captions' : 'text'} size={12} />}
         <span>{clip.type === 'text' ? clip.text.content.split('\n')[0] : clip.name}</span>
         {clip.speed !== 1 && <em>{clip.speed}×</em>}
-        {hasFx && <em title="Color graded">fx</em>}
+        {hasFx && <em title="Color graded / masked">fx</em>}
       </div>
+      {tiles && <div className="clip-thumbs strip" style={{ height: thumbH }}>{tiles}</div>}
       {bg && <div className="clip-thumbs" style={bg} />}
       {wave && <div className={'clip-wave ' + (clip.type === 'video' ? 'small' : '')} style={wave} />}
       {clip.transitionIn && <div className="tr-mark in" style={{ width: clip.transitionIn.duration * zoom }} />}

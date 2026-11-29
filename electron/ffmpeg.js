@@ -111,6 +111,19 @@ async function waveform(file, cacheDir) {
   return fs.existsSync(out) ? out : null;
 }
 
+/** Filmstrip sprite (N frames side by side) for timeline thumbnails; decodes keyframes only, so it is fast. */
+const STRIP_FRAMES = 40, STRIP_H = 72;
+async function strip(file, cacheDir, duration) {
+  const out = path.join(cacheDir, 'strip_' + hashFile(file) + '.jpg');
+  if (fs.existsSync(out)) return { path: out, count: STRIP_FRAMES, h: STRIP_H };
+  const rate = Math.max(0.001, STRIP_FRAMES / Math.max(0.1, duration));
+  await run(['-hide_banner', '-y', '-skip_frame', 'nokey', '-i', file, '-an', '-vf', `fps=${rate.toFixed(6)},scale=-2:${STRIP_H},tile=${STRIP_FRAMES}x1`, '-frames:v', '1', '-q:v', '5', out]);
+  if (!fs.existsSync(out)) { // some files have too few keyframes: fall back to decoding everything
+    await run(['-hide_banner', '-y', '-i', file, '-an', '-vf', `fps=${rate.toFixed(6)},scale=-2:${STRIP_H},tile=${STRIP_FRAMES}x1`, '-frames:v', '1', '-q:v', '5', out]);
+  }
+  return fs.existsSync(out) ? { path: out, count: STRIP_FRAMES, h: STRIP_H } : null;
+}
+
 /**
  * Create a browser-playable H.264 proxy (like "optimized media" in pro NLEs).
  * HDR sources keep their PQ/HLG code values (BT.2020 RGB stored through an explicit BT.709 matrix with
@@ -158,4 +171,4 @@ function exportVideo(args, duration, onProgress, cwd) {
 }
 function cancelExport() { if (currentExport) { try { currentExport.stdin.write('q'); } catch (_) {} const p = currentExport; setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} }, 1500); } }
 
-module.exports = { ffmpegPath, run, probe, thumbnail, waveform, proxy, exportVideo, cancelExport, parseTime };
+module.exports = { ffmpegPath, run, probe, thumbnail, waveform, proxy, strip, exportVideo, cancelExport, parseTime };

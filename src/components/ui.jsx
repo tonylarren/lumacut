@@ -80,3 +80,39 @@ export function Modal({ title, onClose, children, footer, width = 520 }) {
     </div>
   );
 }
+
+/** Right-click menu. items: [{ label, key, action, danger, disabled, checked, sub: [...] } | null (separator)] */
+export function ContextMenu({ x, y, items, onClose }) {
+  const ref = React.useRef(null);
+  const [pos, setPos] = useState({ x, y });
+  const [open, setOpen] = useState(null);
+  React.useLayoutEffect(() => {
+    const r = ref.current.getBoundingClientRect();
+    setPos({ x: Math.min(x, window.innerWidth - r.width - 6), y: Math.min(y, window.innerHeight - r.height - 6) });
+  }, [x, y]);
+  React.useEffect(() => {
+    const close = (e) => { if (!ref.current || !ref.current.contains(e.target)) onClose(); };
+    const esc = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('pointerdown', close, true); window.addEventListener('keydown', esc); window.addEventListener('blur', onClose);
+    return () => { window.removeEventListener('pointerdown', close, true); window.removeEventListener('keydown', esc); window.removeEventListener('blur', onClose); };
+  }, [onClose]);
+  return (
+    <div className="ctx-menu" ref={ref} style={{ left: pos.x, top: pos.y }} role="menu" onContextMenu={(e) => e.preventDefault()}>
+      {items.map((it, i) => it === null ? <div key={i} className="ctx-sep" /> : (
+        <div key={i} className={`ctx-item ${it.danger ? 'danger' : ''} ${it.disabled ? 'disabled' : ''}`} role="menuitem"
+          onPointerEnter={() => setOpen(it.sub ? i : null)}
+          onClick={() => { if (it.disabled || it.sub) return; onClose(); it.action && it.action(); }}>
+          <span className="ctx-check">{it.checked ? '✓' : ''}</span>
+          <span className="ctx-label">{it.label}</span>
+          {it.key && <kbd>{it.key}</kbd>}
+          {it.sub && <span className="ctx-arrow">▸</span>}
+          {it.sub && open === i && (
+            <div className="ctx-menu sub">
+              {it.sub.map((s, j) => <div key={j} className="ctx-item" onClick={(e) => { e.stopPropagation(); onClose(); s.action(); }}><span className="ctx-check">{s.checked ? '✓' : ''}</span><span className="ctx-label">{s.label}</span></div>)}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
