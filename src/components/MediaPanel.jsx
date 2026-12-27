@@ -9,6 +9,7 @@ import { defaultColor } from '../lib/model.js';
 import { importFlow } from '../lib/actions.js';
 import Captions from './Captions.jsx';
 import Mixer from './Mixer.jsx';
+import BeatPanel from './BeatPanel.jsx';
 import { binDrag } from './Timeline.jsx';
 
 const TABS = [
@@ -16,6 +17,7 @@ const TABS = [
   { id: 'text', icon: 'text', label: 'Text' },
   { id: 'filters', icon: 'wand', label: 'Filters' },
   { id: 'transitions', icon: 'transition', label: 'Transitions' },
+  { id: 'beats', icon: 'beat', label: 'Beats' },
   { id: 'captions', icon: 'captions', label: 'Captions' },
   { id: 'mixer', icon: 'mixer', label: 'Mixer' },
 ];
@@ -37,6 +39,7 @@ export default function MediaPanel() {
         {tab === 'text' && <TextTab />}
         {tab === 'filters' && <FiltersTab />}
         {tab === 'transitions' && <TransitionsTab />}
+        {tab === 'beats' && <BeatPanel />}
         {tab === 'captions' && <Captions />}
         {tab === 'mixer' && <Mixer />}
       </div>

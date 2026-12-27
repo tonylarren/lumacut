@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('lumacut', {
   openMediaDialog: () => ipcRenderer.invoke('dialog:openMedia'),
   probe: (file) => ipcRenderer.invoke('media:probe', file),
   makeProxy: (file, duration, hdr) => ipcRenderer.invoke('media:proxy', file, duration, hdr),
+  decodeAudio: async (file, rate) => { const u8 = await ipcRenderer.invoke('media:pcm', file, rate); return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); },
   makeStrip: (file, duration) => ipcRenderer.invoke('media:strip', file, duration),
   fileExists: (file) => ipcRenderer.invoke('media:exists', file),
   onProxyProgress: (cb) => { const h = (_e, f, p) => cb(f, p); ipcRenderer.on('media:proxy-progress', h); return () => ipcRenderer.off('media:proxy-progress', h); },

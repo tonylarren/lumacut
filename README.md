@@ -80,6 +80,13 @@ The app reads releases from the repository in `package.json` → `lumacutUpdates
 - HDR scopes: waveform and parade marked in nits (PQ) or signal % (HLG). The viewer shows an accurate SDR rendition of the HDR timeline.
 - Preview matches export: HDR clips get "code-value" proxies, so the preview runs exactly the same 65³ tetrahedral transform as FFmpeg. The tests check this within 1 level.
 
+**Beat sync**
+- **Detect beats:** open the **Beats** tab (or right-click a music clip) and click **Detect beats**. LumaCut works out the tempo (BPM), every beat and the downbeats (beat 1 of each bar), offline in a few seconds. On test songs from 90 to 174 BPM, including backbeat grooves, beats land within ~3 ms of the drum hits.
+- **On the timeline:** beat markers appear on the song clip (taller on downbeats), with optional guide lines across all tracks; show every beat, every 2 or every bar. Clip edges and the playhead snap to beats.
+- **Cut on the beat:** splits the selected clips (or the video under the song) at every beat shown (**Alt+C**).
+- **Beat montage:** lays a series of clips back to back so each change lands on a beat, 1, 2, 4 or 8 beats per clip. Videos shorter than that get fewer beats.
+- **Manual markers:** press **M** while the song plays to tap your own hits; they snap and are used for cuts too. **Shift+M** removes one, and **Shift+↑ / ↓** jumps between beats and markers.
+
 **Chroma key and masks**
 - Green/blue-screen keying with an eyedropper, similarity, smoothness and spill suppression. The preview shader reimplements FFmpeg's `chromakey` and `despill` math, so the key looks the same in the export.
 - Shape masks (rectangle with rounded corners, or ellipse) with position, size, rotation, feather and invert.
@@ -129,6 +136,8 @@ Press **?** in the app for the full, searchable list. They work on QWERTY and AZ
 | V / B | Selection / blade tool | N | Snapping on/off |
 | + / − · Shift+Z | Zoom timeline · zoom to fit | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+S · Ctrl+Shift+S | Save · save as | Ctrl+I · Ctrl+E | Import · export |
+| M / Shift+M | Add / remove marker | Shift+↑ / ↓ | Previous / next beat or marker |
+| Alt+C | Cut video on every beat | | |
 | Alt+drag clip edge | Ripple trim | ? | Show all shortcuts |
 
 ## Building from source
@@ -138,7 +147,7 @@ Requirements: Node.js 20+ (22 recommended) and Git.
 ```bash
 npm install
 npm run dev          # hot-reloading development build
-npm test             # export-engine tests: renders real videos through FFmpeg and checks pixels/audio
+npm test             # export-engine tests (pixels/audio) + beat detection accuracy on synthetic songs
 npm run test:e2e     # drives the real app (needs a display; on Linux use xvfb-run)
 npm run dist:win     # -> release/LumaCut-Setup-x.y.z.exe and release/LumaCut-x.y.z-Portable.exe
 ```
@@ -163,6 +172,7 @@ src/lib/         pure logic shared by preview and export
   mask.js        shape masks (shared canvas renderer)
   text.js        text renderer (canvas; rasterized to PNG for export)
   srt.js         subtitle import/export
+  beats.js       beat detection (onset flux → tempo → DP beat tracking → downbeats), run in a Web Worker
   exportGraph.js timeline → FFmpeg filter_complex graph, LUT and per-frame command files
   exportRunner.js renders text/mask assets and runs an export job
 src/components/  React UI: TopBar, MediaPanel, Viewer, Inspector, Timeline, Dialogs,
@@ -174,6 +184,8 @@ test/            export.test.mjs (renders projects using every feature and check
 ![Auto-captions](docs/captions.png)
 
 ![HDR timeline with nits waveform](docs/hdr.png)
+
+![Beat sync](docs/beats.png)
 
 ## Roadmap
 

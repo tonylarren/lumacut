@@ -33,6 +33,7 @@ export function newProject() {
     markers: [],
     masterVolume: 1,
     markIn: null, markOut: null, // In/Out marks (export range)
+    beatGuides: true, beatClipId: null, // beat sync
     colorSpace: 'sdr', // 'sdr' | 'pq' (HDR10) | 'hlg'
     hdrPeak: 1000,      // HDR mastering peak (nits)
   };

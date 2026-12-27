@@ -111,6 +111,18 @@ async function waveform(file, cacheDir) {
   return fs.existsSync(out) ? out : null;
 }
 
+/** Decode audio to mono float32 PCM (for beat detection). Returns a Buffer of f32le samples. */
+function pcm(file, rate = 11025) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-i', file, '-vn', '-ac', '1', '-ar', String(rate), '-f', 'f32le', 'pipe:1'], { windowsHide: true });
+    const chunks = []; let err = '';
+    proc.stdout.on('data', (d) => chunks.push(d));
+    proc.stderr.on('data', (d) => { err += d.toString(); });
+    proc.on('error', reject);
+    proc.on('close', (code) => (code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error('Could not decode audio: ' + err.split('\n')[0]))));
+  });
+}
+
 /** Filmstrip sprite (N frames side by side) for timeline thumbnails; decodes keyframes only, so it is fast. */
 const STRIP_FRAMES = 40, STRIP_H = 72;
 async function strip(file, cacheDir, duration) {
@@ -171,4 +183,4 @@ function exportVideo(args, duration, onProgress, cwd) {
 }
 function cancelExport() { if (currentExport) { try { currentExport.stdin.write('q'); } catch (_) {} const p = currentExport; setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} }, 1500); } }
 
-module.exports = { ffmpegPath, run, probe, thumbnail, waveform, proxy, strip, exportVideo, cancelExport, parseTime };
+module.exports = { ffmpegPath, run, probe, thumbnail, waveform, proxy, strip, pcm, exportVideo, cancelExport, parseTime };

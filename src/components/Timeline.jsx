@@ -3,6 +3,7 @@ import { useStore, mediaUrl, freeStart } from '../lib/store.js';
 import { IconButton, Icon, ContextMenu } from './ui.jsx';
 import { projectDuration, maxClipDuration, clipEnd, fmtShort, fmtTime } from '../lib/model.js';
 import { keyframeTimes } from '../lib/animation.js';
+import { clipBeatTimes } from '../lib/beats.js';
 import { isIdentityColor } from '../lib/color.js';
 
 const HEADER_W = 168;
@@ -78,8 +79,9 @@ export default function Timeline() {
     return rows.find((r) => y >= r.top && y < r.top + r.h) || null;
   };
   const snapPts = useCallback((exclude) => {
-    const pts = [0, useStore.getState().playhead];
-    for (const c of useStore.getState().project.clips) if (!exclude.includes(c.id)) pts.push(c.start, clipEnd(c));
+    const st2 = useStore.getState();
+    const pts = [0, st2.playhead, ...st2.beatTimes({ every: 1 })];
+    for (const c of st2.project.clips) if (!exclude.includes(c.id)) pts.push(c.start, clipEnd(c));
     return pts;
   }, []);
   const snapTo = (t, pts, px = 8) => {
@@ -352,6 +354,8 @@ export default function Timeline() {
         ...(clip.type !== 'text' && clip.type !== 'image' ? [{ label: 'Speed', sub: [0.25, 0.5, 1, 1.5, 2, 4].map((v) => ({ label: `${v}×`, checked: Math.abs(clip.speed - v) < 0.01, action: () => st.applyToSelection((c, p) => { if (c.type !== 'video' && c.type !== 'audio') return; const m = p.media.find((x) => x.id === c.mediaId); const src = c.duration * c.speed; c.speed = v; c.duration = Math.min(src / v, maxClipDuration(c, m)); }) })) }] : []),
         ...(clip.type !== 'audio' ? [{ label: 'Reset transform', action: () => st.applyToSelection((c) => { if (c.transform) { c.transform = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }; } }) }] : []),
         ...(clip.color ? [{ label: 'Reset color', action: () => st.resetColor() }] : []),
+        ...((clip.type === 'audio' || (clip.type === 'video' && mediaById[clip.mediaId]?.hasAudio)) ? [{ label: mediaById[clip.mediaId]?.beats ? 'Re-detect beats' : 'Detect beats', action: () => { st.setBeatClip(clip.id); st.detectBeats(clip.mediaId); st.setLeftTab('beats'); } }] : []),
+        ...(clip.type !== 'audio' && st.beatClip() ? [{ label: 'Cut on beats', key: 'Alt+C', action: () => st.cutOnBeats() }, { label: 'Fit to beats', action: () => st.fitToBeats() }] : []),
         { label: clip.disabled ? 'Enable clip' : 'Disable clip', key: 'Shift+E', action: () => st.toggleClipsEnabled() },
         { label: 'Mark In/Out to clip', key: 'X', action: () => st.markClip() },
         null,
@@ -364,6 +368,7 @@ export default function Timeline() {
         { label: 'Paste here', key: 'Ctrl+V', disabled: !useStore.getState().clipboard, action: () => { st.setPlayhead(t); st.paste(); } },
         { label: 'Paste insert here', key: 'Ctrl+Shift+V', disabled: !useStore.getState().clipboard, action: () => { st.setPlayhead(t); st.pasteInsert(); } },
         { label: 'Move playhead here', action: () => st.setPlayhead(t) },
+        { label: 'Add marker here', key: 'M', action: () => { st.setPlayhead(t); st.addMarker(); } },
         ...(track ? [{ label: `Select all on ${track.name}`, action: () => st.selectAllOnTrack(track.id) }] : []),
         null,
         { label: 'Add video track', action: () => st.addTrack('video') },
@@ -403,6 +408,17 @@ export default function Timeline() {
   for (let t = t0; t <= t1 + step; t += step) ticks.push(t);
   const minor = step / 5;
   const dragging = !!(dragKind || ghost);
+  // beat guide lines (visible range only)
+  const beatClip = st.beatClip();
+  let beatGuideEls = null;
+  if (beatClip && project.beatGuides !== false) {
+    const info = mediaById[beatClip.mediaId]?.beats;
+    const all = clipBeatTimes(beatClip, info, beatClip.beatEvery || 1);
+    const lo = view.left / zoom - 1, hi = (view.left + view.width) / zoom + 1;
+    const vis = all.filter((b) => b.t >= lo && b.t <= hi);
+    const spacing = vis.length > 1 ? (vis[1].t - vis[0].t) * zoom : 99;
+    if (spacing >= 4) beatGuideEls = vis.map((b) => <div key={b.i} className={'beat-guide' + (b.down ? ' down' : '')} style={{ left: HEADER_W + b.t * zoom }} />);
+  }
 
   return (
     <section className="timeline">
@@ -435,6 +451,7 @@ export default function Timeline() {
           <div className="tl-ruler-row" style={{ height: RULER_H }}>
             <div className="tl-corner" style={{ width: HEADER_W }}>{fmtTime(playhead, fps)}</div>
             <div className="tl-ruler" style={{ width: totalW }} onPointerDown={scrub}>
+              {(project.markers || []).map((m) => <div key={m.id} className="marker-flag" style={{ left: m.t * zoom }} title={`Marker ${fmtTime(m.t, fps)} · right-click to remove`} onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); st.removeMarkerNear(m.t, 0.01); }} />)}
               {(project.markIn != null || project.markOut != null) && (
                 <div className="io-range" title="In/Out range (export) · Alt+X to clear" style={{ left: (project.markIn ?? 0) * zoom, width: Math.max(2, ((project.markOut ?? duration) - (project.markIn ?? 0)) * zoom) }}>
                   {project.markIn != null && <span className="io-in">In</span>}
@@ -474,6 +491,8 @@ export default function Timeline() {
           <div className="playhead" style={{ left: HEADER_W + playhead * zoom }}>
             <div className="ph-head" onPointerDown={scrub} title={fmtTime(playhead, fps)} />
           </div>
+          {beatGuideEls}
+          {(project.markers || []).map((m) => <div key={m.id} className="marker-line" style={{ left: HEADER_W + m.t * zoom }} />)}
           {(project.markIn != null || project.markOut != null) && <div className="io-shade" style={{ left: HEADER_W + (project.markIn ?? 0) * zoom, width: Math.max(2, ((project.markOut ?? duration) - (project.markIn ?? 0)) * zoom) }} />}
           {snapLine !== null && <div className="snap-line" style={{ left: HEADER_W + snapLine * zoom }} />}
           {marquee && <div className="marquee" style={{ left: HEADER_W + marquee.x0, top: marquee.y0, width: marquee.x1 - marquee.x0, height: marquee.y1 - marquee.y0 }} />}
@@ -497,6 +516,12 @@ function fmtRuler(t, step) {
   const m = Math.floor(t / 60), s = t - m * 60;
   if (step < 1) return `${m}:${s.toFixed(step < 0.1 ? 2 : 1).padStart(step < 0.1 ? 5 : 4, '0')}`;
   return `${m}:${String(Math.round(s)).padStart(2, '0')}`;
+}
+
+function BeatTicks({ clip, beats, zoom }) {
+  const ticks = clipBeatTimes(clip, beats, clip.beatEvery || 1);
+  if (ticks.length > 1 && (ticks[1].t - ticks[0].t) * zoom < 3) return null; // too dense at this zoom
+  return <div className="beat-ticks">{ticks.map((b) => <i key={b.i} className={b.down ? 'down' : ''} style={{ left: (b.t - clip.start) * zoom, opacity: 0.45 + 0.55 * b.strength }} />)}</div>;
 }
 
 const Clip = React.memo(function Clip({ clip, media, zoom, height, selected, onPointerDown, onContextMenu, onKeyframe }) {
@@ -543,6 +568,7 @@ const Clip = React.memo(function Clip({ clip, media, zoom, height, selected, onP
       {clip.keyframes && keyframeTimes(clip).filter((t) => t >= 0 && t <= clip.duration).map((t) => (
         <div key={t} className="kf-dot" style={{ left: t * zoom }} title={`Keyframe at ${fmtShort(t)}`} onPointerDown={(e) => { e.stopPropagation(); onKeyframe(t); }} />
       ))}
+      {media?.beats && (clip.type === 'audio' || clip.type === 'video') && <BeatTicks clip={clip} beats={media.beats} zoom={zoom} />}
       {clip.key?.enabled && <em className="badge-key" title="Chroma key">key</em>}
       <div className="trim l" onPointerDown={(e) => onPointerDown(e, clip, 'trim-l')} />
       <div className="trim r" onPointerDown={(e) => onPointerDown(e, clip, 'trim-r')} />

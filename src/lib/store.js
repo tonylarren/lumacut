@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { newProject, createClip, uid, clipEnd, maxClipDuration, projectDuration, defaultColor, defaultText, defaultTransform } from './model.js';
 import { kfAst, kfAt, setKeyframe, removeKeyframe, shiftKeyframes, KF_PROPS } from './animation.js';
 import { evaluate } from './expr.js';
+import { clipBeatTimes } from './beats.js';
+import { analyzeFile } from './beatAnalysis.js';
 
 const api = () => window.lumacut;
 const inFlight = new Map(); // path -> Promise<mediaId> while probing
@@ -436,6 +438,126 @@ export const useStore = create((set, get) => ({
   },
   clearMarks() { get().commit((p) => { if (p.markIn == null && p.markOut == null) return false; p.markIn = null; p.markOut = null; }); },
   goToMark(which) { const v = get().project[which === 'in' ? 'markIn' : 'markOut']; if (v != null) { set({ playing: false }); get().setPlayhead(v); } },
+  // ---------- beat sync ----------
+  beatJobs: {}, // mediaId -> true while analyzing
+  /** Detect the beats of a media file (cached on the media item, not part of undo). */
+  async detectBeats(mediaId) {
+    const m = get().project.media.find((x) => x.id === mediaId);
+    if (!m || !m.hasAudio) { get().notify('This clip has no audio to analyze'); return null; }
+    if (get().beatJobs[mediaId]) return null;
+    set({ beatJobs: { ...get().beatJobs, [mediaId]: true } });
+    try {
+      const r = await analyzeFile(m.path);
+      if (!r.beats.length) { get().notify('No clear beat found in this audio', 'error'); return null; }
+      get().patchMediaSilently(mediaId, { beats: { ...r, v: 1 } });
+      get().notify(`${Math.round(r.bpm)} BPM · ${r.beats.length} beats detected`);
+      return r;
+    } catch (e) { get().notify('Beat detection failed: ' + (e.message || e), 'error'); return null; }
+    finally { const j = { ...get().beatJobs }; delete j[mediaId]; set({ beatJobs: j }); }
+  },
+  /** The music clip that drives beat sync: the chosen one, else the first clip with detected beats. */
+  beatClip() {
+    const p = get().project;
+    const withBeats = (c) => c && p.media.find((m) => m.id === c.mediaId)?.beats;
+    const chosen = p.clips.find((c) => c.id === p.beatClipId);
+    if (withBeats(chosen)) return chosen;
+    return p.clips.filter((c) => (c.type === 'audio' || c.type === 'video') && withBeats(c)).sort((a, b) => a.start - b.start)[0] || null;
+  },
+  /** Timeline beat times of the beat clip (every N beats, as shown), plus manual markers. */
+  beatTimes({ every, markers = true } = {}) {
+    const p = get().project; const c = get().beatClip();
+    let times = [];
+    if (c) times = clipBeatTimes(c, p.media.find((m) => m.id === c.mediaId).beats, every || c.beatEvery || 1).map((b) => b.t);
+    if (markers) times = times.concat((p.markers || []).map((m) => m.t));
+    return [...new Set(times.map((t) => Math.round(t * 1000) / 1000))].sort((a, b) => a - b);
+  },
+  setBeatClip(clipId) { get().commit((p) => { p.beatClipId = clipId; }); },
+  setBeatEvery(clipId, every) { get().updateClip(clipId, (c) => { c.beatEvery = every; }); },
+  toggleBeatGuides() { get().commit((p) => { p.beatGuides = !p.beatGuides; }); },
+  /** Split visual clips at every beat inside them. Targets: selected visual clips, else all visual clips under the music. */
+  cutOnBeats(ids, every) {
+    const p0 = get().project;
+    const times = get().beatTimes({ every });
+    if (!times.length) { get().notify('Detect beats (or add markers with M) first'); return 0; }
+    let targets = p0.clips.filter((c) => (ids || get().selection).includes(c.id) && c.type !== 'audio');
+    if (!targets.length) {
+      const bc = get().beatClip();
+      const a = bc ? bc.start : 0, b = bc ? bc.start + bc.duration : Infinity;
+      targets = p0.clips.filter((c) => c.type !== 'audio' && !c.caption && c.start < b && c.start + c.duration > a);
+    }
+    targets = targets.filter((c) => !p0.tracks.find((t) => t.id === c.trackId)?.locked);
+    if (!targets.length) { get().notify('Select the video clips to cut'); return 0; }
+    let made = 0;
+    const fps = p0.fps;
+    get().commit((p) => {
+      for (const t of targets) {
+        let c = p.clips.find((x) => x.id === t.id);
+        const cuts = times.filter((x) => x > c.start + 1 / fps && x < c.start + c.duration - 1 / fps);
+        for (const at of cuts) {
+          const local = at - c.start;
+          const right = clone(c);
+          right.id = uid('clip'); right.start = at; right.duration = c.duration - local; right.in = c.in + local * c.speed;
+          right.transitionIn = null; right.fadeIn = 0; shiftKeyframes(right, local, right.duration);
+          c.duration = local; c.transitionOut = null; c.fadeOut = 0; shiftKeyframes(c, 0, local);
+          p.clips.push(right); made++;
+          c = right;
+        }
+      }
+    });
+    get().notify(made ? `Cut into ${made + targets.length} clips on the beat` : 'No beats fall inside those clips');
+    return made;
+  },
+  /**
+   * Montage: lay the clips out back to back so every clip change lands on a beat (beatsPerClip beats each).
+   * Targets: selected visual clips (in timeline order), else every visual clip on the main video track.
+   */
+  fitToBeats(ids, beatsPerClip = 1) {
+    const p0 = get().project;
+    const beats = get().beatTimes({ every: 1, markers: false });
+    if (beats.length < 2) { get().notify('Detect the beats of a song first'); return; }
+    let targets = p0.clips.filter((c) => (ids || get().selection).includes(c.id) && c.type !== 'audio');
+    if (!targets.length) { const v1 = p0.tracks.filter((t) => t.type === 'video').slice(-1)[0]; targets = p0.clips.filter((c) => c.trackId === v1.id && c.type !== 'audio'); }
+    targets = targets.sort((a, b) => a.start - b.start || a.trackId.localeCompare(b.trackId));
+    if (!targets.length) { get().notify('Select the clips to fit to the beat'); return; }
+    const trackId = targets[0].trackId;
+    if (p0.tracks.find((t) => t.id === trackId)?.locked) { get().notify('That track is locked'); return; }
+    const first = targets[0].start;
+    let bi = beats.findIndex((b) => b >= first - 1e-3); if (bi < 0) bi = beats.length - 1;
+    // start on the nearest beat to where the first clip is
+    if (bi > 0 && Math.abs(beats[bi - 1] - first) < Math.abs(beats[bi] - first)) bi--;
+    let placed = 0, lastEnd = beats[bi];
+    get().commit((p) => {
+      const ids2 = targets.map((t) => t.id);
+      const others = p.clips.filter((c) => c.trackId === trackId && !ids2.includes(c.id));
+      for (const t of targets) {
+        const c = p.clips.find((x) => x.id === t.id);
+        const media = p.media.find((m) => m.id === c.mediaId);
+        const maxD = maxClipDuration({ ...c, in: c.in }, media);
+        if (bi >= beats.length - 1) break;
+        let n = Math.min(beatsPerClip, beats.length - 1 - bi);
+        while (n > 1 && beats[bi + n] - beats[bi] > maxD + 1e-6) n--; // short source: fewer beats
+        const start = beats[bi], end = Math.min(beats[bi + n], start + maxD);
+        c.trackId = trackId; c.start = start; c.duration = end - start;
+        c.transitionIn = null; c.transitionOut = null;
+        bi += n; placed++; lastEnd = c.start + c.duration;
+      }
+      // push later clips on that track out of the way
+      const shift = others.filter((o) => o.start < lastEnd && o.start + o.duration > beats[0] && o.start >= first - 1e-3);
+      if (shift.length) { const d = lastEnd - Math.min(...shift.map((o) => o.start)); for (const o of others) if (o.start >= first - 1e-3) o.start += Math.max(0, d); }
+    });
+    set({ selection: targets.map((t) => t.id) });
+    get().notify(`${placed} clips fitted to the beat`);
+  },
+  /** Manual markers (M): help line cuts up with hits the detector doesn't catch. */
+  addMarker() { const t = Math.round(get().playhead * 1000) / 1000; get().commit((p) => { p.markers = p.markers || []; if (p.markers.some((m) => Math.abs(m.t - t) < 0.02)) return false; p.markers.push({ id: uid('mk'), t }); p.markers.sort((a, b) => a.t - b.t); }); },
+  removeMarkerNear(t, tol = 0.25) { get().commit((p) => { const m = (p.markers || []).reduce((best, x) => (Math.abs(x.t - t) < tol && (!best || Math.abs(x.t - t) < Math.abs(best.t - t)) ? x : best), null); if (!m) return false; p.markers = p.markers.filter((x) => x !== m); }); },
+  clearMarkers() { get().commit((p) => { if (!(p.markers || []).length) return false; p.markers = []; }); },
+  /** Shift+Up / Shift+Down: previous / next beat or marker. */
+  jumpBeat(dir) {
+    const ph = get().playhead; const pts = get().beatTimes({ every: 1 });
+    const t = dir < 0 ? [...pts].reverse().find((x) => x < ph - 1e-3) : pts.find((x) => x > ph + 1e-3);
+    if (t !== undefined) { set({ playing: false }); get().setPlayhead(t); } else if (!pts.length) get().notify('No beats or markers yet');
+  },
   selectAllOnTrack(trackId) { set({ selection: get().project.clips.filter((c) => c.trackId === trackId).map((c) => c.id) }); },
 
   // ---------- keyframes ----------

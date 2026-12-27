@@ -62,6 +62,13 @@ export const SHORTCUTS = [
   { group: 'Select & mark', keys: ['Shift+I'], label: 'Go to In', run: (st) => st.goToMark('in') },
   { group: 'Select & mark', keys: ['Shift+O'], label: 'Go to Out', run: (st) => st.goToMark('out') },
 
+  // Beat sync
+  { group: 'Beat sync', keys: ['M'], label: 'Add a marker at the playhead (tap along while playing)', run: (st) => st.addMarker() },
+  { group: 'Beat sync', keys: ['Shift+M'], label: 'Remove the marker nearest the playhead', run: (st) => st.removeMarkerNear(st.playhead) },
+  { group: 'Beat sync', keys: ['Shift+Up'], label: 'Previous beat / marker', run: (st) => st.jumpBeat(-1) },
+  { group: 'Beat sync', keys: ['Shift+Down'], label: 'Next beat / marker', run: (st) => st.jumpBeat(1) },
+  { group: 'Beat sync', keys: ['Alt+C'], label: 'Cut video on every beat', run: (st) => st.cutOnBeats() },
+
   // View
   { group: 'View', keys: ['+', '='], label: 'Zoom timeline in', run: () => zoom(1.3) },
   { group: 'View', keys: ['-'], label: 'Zoom timeline out', run: () => zoom(1 / 1.3) },
